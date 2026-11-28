@@ -115,3 +115,13 @@ The `python_checked_*` fixtures are outputs of `written_tar(false)`,
 ownership. `zipfile.read` and `testzip` verified both ZIP layouts and
 methods 0, 8 and 93. The law also writes the TAR in reversed input order and
 checks that the bytes match.
+
+## Use and verification
+
+The package identity is `hirsel.ai/archive`. It depends only on the installed
+Hirsel toolchain's `std@1`. Run its conformance law from the repository root:
+
+```sh
+hirsel test . --locked --rerun
+hirsel laws check .
+```
