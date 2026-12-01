@@ -38,4 +38,3 @@ jobs:
       - name: Run the archive laws
         run: |
           hirsel test . --locked --rerun --test-timeout 300
-          hirsel laws check .

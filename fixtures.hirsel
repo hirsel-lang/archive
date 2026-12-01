@@ -1,6 +1,7 @@
 // Reference bytes generated independently. See README.md for commands.
 fn fixture(encoded: Bytes) -> Bytes {
-    let Some(take data) = std.base64.decode(encoded) else {
+    let mut data: Bytes = list.new()
+    if !std.base64.decode(mut data, encoded) {
         fail("invalid fixture base64")
     }
     take data

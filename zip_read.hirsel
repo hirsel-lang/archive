@@ -296,14 +296,14 @@ fn decompress(method: Method, start: u64, end: u64, max_window: u64, max_output:
         limits.step(mut budget)?
         list.clear(mut piece)
         let step = if let Some(mut d) = flate {
-            match std.flate.decode_step_bounded(mut d, input, lo, list.len(input), mut piece,
+            match std.flate.decode_step_bounded(mut d, mut piece, input, lo, list.len(input),
                 max_output - decoded) {
                 Ok(info) => info,
                 Error(TooLarge()) => return Error(over_limit),
                 Error(_) => return Error(Invalid),
             }
         } else if let Some(mut d) = zstd {
-            match std.zstd.decode_step(mut d, input, lo, list.len(input), mut piece) {
+            match std.zstd.decode_step(mut d, mut piece, input, lo, list.len(input)) {
                 Ok(info) => info,
                 Error(TooLarge()) => return Error(over_limit),
                 Error(WindowTooLarge(_)) => return Error(WindowLimit),
@@ -318,7 +318,7 @@ fn decompress(method: Method, start: u64, end: u64, max_window: u64, max_output:
             crc = std.crc32.update(crc, piece, 0, step.produced)
             sink(piece)?
         }
-        if step.ended {
+        if step.stop == Done {
             let packed = at - start - (list.len(input) - lo)
             return Ok(Decoded(packed: packed, size: decoded, crc: crc))
         }

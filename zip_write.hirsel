@@ -161,10 +161,11 @@ fn write_files(inputs: List[Input], caps: limits.Limits, force_zip64: bool,
         }
         limits.entry(mut budget, size)?
         limits.step(mut budget)?
-        let data: Bytes = match input.method {
-            Store => clone(input.body),
-            Deflate => std.flate.encode(Raw, input.body, 6),
-            Zstd => std.zstd.encode(input.body, 1),
+        let mut data: Bytes = list.new()
+        match input.method {
+            Store => list.extend(mut data, input.body),
+            Deflate => std.flate.encode(mut data, Raw, input.body, 6),
+            Zstd => std.zstd.encode(mut data, input.body, 1),
         }
         let packed = list.len(data)
         limits.ratio(size, packed, caps.ratio)?
