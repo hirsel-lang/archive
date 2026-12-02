@@ -5,7 +5,9 @@ archive bytes generated for this repository by the tools documented in
 `README.md`; no tool implementation is vendored here.
 
 `docs/prior-art.md` records adaptation of Go standard library archive reader
-behavior and test vectors. Go is BSD-3-Clause licensed:
+behavior and test vectors (`go_vectors.hirsel` and `go_conformance.hirsel`
+incorporate selected testdata fixtures from Go `src/archive/tar/testdata` and
+`src/archive/zip/testdata`). Go is BSD-3-Clause licensed:
 
 ```text
 Copyright 2009 The Go Authors.
