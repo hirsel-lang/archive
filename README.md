@@ -123,5 +123,4 @@ Hirsel toolchain's `std@1`. Run its conformance law from the repository root:
 
 ```sh
 hirsel test . --locked --rerun
-hirsel laws check .
 ```

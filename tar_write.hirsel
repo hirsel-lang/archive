@@ -8,12 +8,12 @@ pub fn file(take name: Bytes, size: u64, mtime: Time) -> Member {
 }
 
 fn put_octal(mut block: Bytes, at: u64, width: u64, value: u64) {
-    let mut num = value
-    for i in 1u64 .. width {
-        let digit: u8 = int.narrow(num % 8)
-        block[at + width - i - 1] = 48 + digit
-        num /= 8
-    }
+    let mut digits: Inline[u8, 64] =[0; 64]
+    let start = int.radix_digits(value, 8, mut digits)
+    let stop = at + width - 1
+    let first = stop - (64 - start)
+    list.fill_slice(mut block, at, first - at, b'0')
+    list.copy_from_slice(mut block, first, bytebuf.view_inline(digits, start, 64))
 }
 
 fn make_header(name: Bytes, prefix: Bytes, marker: u8, size: u64, link_name: Bytes, m: Member,
@@ -128,15 +128,8 @@ fn validate_member(m: Member, caps: limits.Limits) -> Result[(), limits.Error] {
     if list.len(m.uname) > 32 || list.len(m.gname) > 32 {
         return Error(Invalid)
     }
-    for byte in m.uname {
-        if byte == 0 {
-            return Error(Invalid)
-        }
-    }
-    for byte in m.gname {
-        if byte == 0 {
-            return Error(Invalid)
-        }
+    if list.contains(m.uname, 0) || list.contains(m.gname, 0) {
+        return Error(Invalid)
     }
     Ok(())
 }

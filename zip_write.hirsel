@@ -163,18 +163,23 @@ fn write_files(inputs: List[Input], caps: limits.Limits, force_zip64: bool,
         limits.step(mut budget)?
         let mut data: Bytes = list.new()
         match input.method {
-            Store => list.extend(mut data, input.body),
+            Store => (),
             Deflate => std.flate.encode(mut data, Raw, input.body, 6),
             Zstd => std.zstd.encode(mut data, input.body, 1),
         }
-        let packed = list.len(data)
+        let body = if input.method == Store {
+            view input.body
+        } else {
+            view data
+        }
+        let packed = list.len(body)
         limits.ratio(size, packed, caps.ratio)?
         let wide = force_zip64 || size >= MAX32 || packed >= MAX32 || written >= MAX32
         let rec = Record(name: clone(input.name), kind: kind, method: input.method, flags: flags,
             crc: std.crc32.hash(input.body), numbers: Numbers(size: size, packed: packed,
             offset: written, disk: 0), wide: wide)
         limits.emit(mut written, mut budget, caps.input_bytes, file_header(rec, wide, false), sink)?
-        limits.emit(mut written, mut budget, caps.input_bytes, data, sink)?
+        limits.emit(mut written, mut budget, caps.input_bytes, body, sink)?
         list.push(mut records, take rec)
     }
     let start = written

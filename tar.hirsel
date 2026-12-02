@@ -31,20 +31,17 @@ fn empty_pax() -> Pax {
 }
 
 fn zeros(data: Bytes) -> bool {
-    for byte in data {
-        if byte != 0 {
-            return false
-        }
-    }
-    true
+    list.all(data, scoped fn(byte: u8) -> bool {
+        byte == 0
+    })
 }
 
 fn field(block: Bytes, start: u64, width: u64) -> Result[Bytes, limits.Error] {
-    let mut stop = start
-    while stop < start + width && block[stop] != 0 {
-        stop += 1
+    let end = start + width
+    let Some(stop) = list.find_byte(block, start, end, 0) else {
+        return Ok(clone(list.slice(block, start, end)))
     }
-    if !zeros(list.slice(block, stop, start + width)) {
+    if !zeros(list.slice(block, stop, end)) {
         return Error(Invalid)
     }
     Ok(clone(list.slice(block, start, stop)))
@@ -71,15 +68,8 @@ fn octal(block: Bytes, start: u64, width: u64) -> Result[u64, limits.Error] {
 }
 
 fn header_sum(block: Bytes) -> u64 {
-    let mut sum = 0u64
-    for i in 0u64 .. 512 {
-        sum += if i >= 148 && i < 156 {
-            32
-        } else {
-            int.widen(block[i])
-        }
-    }
-    sum
+    // The eight checksum bytes count as spaces, regardless of their contents.
+    list.sum_bytes(list.slice(block, 0, 148)) + 8 * 32 + list.sum_bytes(list.slice(block, 156, 512))
 }
 
 fn check_header(block: Bytes) -> Result[(), limits.Error] {
@@ -113,9 +103,9 @@ fn pax_time(data: Bytes, lo: u64, hi: u64) -> Result[Time, limits.Error] {
     } else {
         lo
     }
-    let mut dot = start
-    while dot < hi && data[dot] != 46 {
-        dot += 1
+    let dot = match list.find_byte(data, start, hi, b'.') {
+        Some(at) => at,
+        None => hi,
     }
     let max: u64 = if negative {
         0x8000000000000000
