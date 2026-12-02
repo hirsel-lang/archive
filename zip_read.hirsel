@@ -276,7 +276,7 @@ fn decompress(method: Method, start: u64, end: u64, max_window: u64, max_output:
         None()
     }
     let mut zstd = if method == Zstd {
-        Some(std.zstd.decoder_bounded(max_window, max_output))
+        Some(std.zstd.decoder(max_window, max_output, None()))
     } else {
         None()
     }
