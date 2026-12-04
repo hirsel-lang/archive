@@ -8,7 +8,7 @@ pub fn file(take name: Bytes, size: u64, mtime: Time) -> Member {
 }
 
 fn put_octal(mut block: Bytes, at: u64, width: u64, value: u64) {
-    let mut digits: Inline[u8, 64] =[0; 64]
+    let mut digits: Inline[u8, 64] = [0; 64]
     let start = int.radix_digits(value, 8, mut digits)
     let stop = at + width - 1
     let first = stop - (64 - start)
@@ -150,8 +150,8 @@ fn write_headers(m: Member, caps: limits.Limits, mut written: u64, mut budget: l
     let split = ustar_split(m.name)
     let (prefix, name): (Bytes, Bytes) = match split {
         Some(0) => (b"", clone(m.name)),
-        Some(at) => (clone(list.slice(m.name, 0, at)), clone(list.slice(m.name, at + 1, list.len(
-            m.name)))),
+        Some(at) => (clone(list.slice(m.name, 0, at)), clone(
+            list.slice(m.name, at + 1, list.len(m.name)))),
         None() => {
             pax_record(mut pax, b"path", m.name)
             (b"", b"PaxMember")
@@ -182,8 +182,8 @@ fn write_headers(m: Member, caps: limits.Limits, mut written: u64, mut budget: l
             return Error(EntryLimit)
         }
         let metadata = file(b"PaxHeader", pax_len, Time(seconds: 0, nanos: 0))
-        limits.emit(mut written, mut budget, caps.input_bytes, make_header(metadata.name, b"", 120,
-            pax_len, b"", metadata, 0), sink)?
+        limits.emit(mut written, mut budget, caps.input_bytes,
+            make_header(metadata.name, b"", 120, pax_len, b"", metadata, 0), sink)?
         limits.emit(mut written, mut budget, caps.input_bytes, pax, sink)?
         emit_zeros(mut written, mut budget, caps.input_bytes, padding(pax_len), sink)?
     }
@@ -192,8 +192,8 @@ fn write_headers(m: Member, caps: limits.Limits, mut written: u64, mut budget: l
         Folder => 53,
         SymbolicLink => 50,
     }
-    limits.emit(mut written, mut budget, caps.input_bytes, make_header(name, prefix, marker, size,
-        link_name, m, seconds), sink)
+    limits.emit(mut written, mut budget, caps.input_bytes,
+        make_header(name, prefix, marker, size, link_name, m, seconds), sink)
 }
 
 fn write_members(members: List[Member], caps: limits.Limits, mut budget: limits.Budget,

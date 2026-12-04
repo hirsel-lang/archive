@@ -221,7 +221,7 @@ fn go_zip_conformance_and_adversarial() -> Result[(), ()] waits {
         "3162f80e9db2a1c7" && tz[1].name == b"gophercolor16x16.png" && tz[1].size == 785 &&
         tz[1].body_sha == "f29bb9177d08fb50", "Go test.zip mismatch")
     // 2. ZIP64 variants (go zip64.zip, zip64-2.zip).
-    for z64 in[go_zip_zip64(), go_zip_zip64_2()] {
+    for z64 in [go_zip_zip64(), go_zip_zip64_2()] {
         let rows = result.unwrap(collect_zip(z64))
         check(list.len(rows) == 1 && rows[0].name == b"README" && rows[0].size == 36 &&
             rows[0].body_sha == "4fe4868227663130", "Go ZIP64 mismatch")
@@ -230,7 +230,7 @@ fn go_zip_conformance_and_adversarial() -> Result[(), ()] waits {
     let dd = result.unwrap(collect_zip(go_zip_dd()))
     check(list.len(dd) == 1 && dd[0].name == b"filename" && dd[0].size == 25 && dd[0].body_sha ==
         "7d33d9ba6defc9dc", "Go dd.zip mismatch")
-    for ddz in[go_zip_datadesc_sig(), go_zip_no_datadesc_sig(), go_zip_crc32_not_streamed()] {
+    for ddz in [go_zip_datadesc_sig(), go_zip_no_datadesc_sig(), go_zip_crc32_not_streamed()] {
         let rows = result.unwrap(collect_zip(ddz))
         check(list.len(rows) == 2 && rows[0].name == b"foo.txt" && rows[0].body_sha ==
             "b5bb9d8014a0f9b1" && rows[1].name == b"bar.txt" && rows[1].body_sha ==
@@ -241,7 +241,7 @@ fn go_zip_conformance_and_adversarial() -> Result[(), ()] waits {
     check(list.len(sub) == 3 && sub[0].name == b"a/" && sub[0].kind == Folder && sub[1].name ==
         b"a/b/" && sub[1].kind == Folder && sub[2].name == b"a/b/c" && sub[2].kind == Regular,
         "Go subdir.zip mismatch")
-    for uz in[go_zip_unix(), go_zip_winxp()] {
+    for uz in [go_zip_unix(), go_zip_winxp()] {
         let rows = result.unwrap(collect_zip(uz))
         check(list.len(rows) == 4 && rows[0].name == b"hello" && rows[0].body_sha ==
             "6536d4feae10cf69" && rows[1].name == b"dir/bar" && rows[1].body_sha ==
@@ -249,7 +249,7 @@ fn go_zip_conformance_and_adversarial() -> Result[(), ()] waits {
             rows[3].name == b"readonly" && rows[3].body_sha == "779ea758cdca523b",
             "Go unix/winxp.zip mismatch")
     }
-    for u8z in[go_zip_utf8_infozip(), go_zip_utf8_7zip()] {
+    for u8z in [go_zip_utf8_infozip(), go_zip_utf8_7zip()] {
         let rows = result.unwrap(collect_zip(u8z))
         check(list.len(rows) == 1 && rows[0].name == b"\xe4\xb8\x96\xe7\x95\x8c",
             "Go UTF-8 ZIP name mismatch")

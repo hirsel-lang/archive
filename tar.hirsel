@@ -267,9 +267,9 @@ fn member(block: Bytes, pax: Pax, global: Pax, max_depth: u64) -> Result[Member,
     }
     let seconds: i64 = int.narrow(octal(block, 136, 12)?)
     let mtime = preferred(pax.mtime, global.mtime, Time(seconds: seconds, nanos: 0))
-    Ok(Member(name: take actual, kind: kind, size: size, link_name: take link_name, mode: octal(
-        block, 100, 8)?, uid: octal(block, 108, 8)?, gid: octal(block, 116, 8)?, uname: field(block,
-        265, 32)?, gname: field(block, 297, 32)?, mtime: mtime))
+    Ok(Member(name: take actual, kind: kind, size: size, link_name: take link_name,
+        mode: octal(block, 100, 8)?, uid: octal(block, 108, 8)?, gid: octal(block, 116, 8)?,
+        uname: field(block, 265, 32)?, gname: field(block, 297, 32)?, mtime: mtime))
 }
 
 fn padding(size: u64) -> u64 {

@@ -176,8 +176,8 @@ fn write_files(inputs: List[Input], caps: limits.Limits, force_zip64: bool,
         limits.ratio(size, packed, caps.ratio)?
         let wide = force_zip64 || size >= MAX32 || packed >= MAX32 || written >= MAX32
         let rec = Record(name: clone(input.name), kind: kind, method: input.method, flags: flags,
-            crc: std.crc32.hash(input.body), numbers: Numbers(size: size, packed: packed,
-            offset: written, disk: 0), wide: wide)
+            crc: std.crc32.hash(input.body),
+            numbers: Numbers(size: size, packed: packed, offset: written, disk: 0), wide: wide)
         limits.emit(mut written, mut budget, caps.input_bytes, file_header(rec, wide, false), sink)?
         limits.emit(mut written, mut budget, caps.input_bytes, body, sink)?
         list.push(mut records, take rec)

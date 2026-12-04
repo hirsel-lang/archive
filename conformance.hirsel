@@ -144,7 +144,7 @@ fn zip_result(data: Bytes, caps: limits.Limits, depth: u64) -> Result[(), limits
 }
 
 fn refusals(inflated: Bytes, nested: Bytes) waits {
-    let names: Inline[Bytes, 8] =[b"../leaf", b"a/../leaf", b"/leaf", b"C:leaf", b"a\\..\\leaf",
+    let names: Inline[Bytes, 8] = [b"../leaf", b"a/../leaf", b"/leaf", b"C:leaf", b"a\\..\\leaf",
         b"nul\x00byte", b"//server/share", b"a/.. /leaf"]
     for name in names {
         check(limits.path(name, 32) == Error(UnsafePath), "unsafe archive path")

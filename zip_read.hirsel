@@ -445,8 +445,8 @@ fn read_local_descriptor(take input_record: Record, payload: u64, size: u64, cap
     let next = descriptor_end(rec, rec.wide, payload + decoded.packed, size, mut budget, source)?
     if !given {
         verify_entry(rec, caps, mut budget)?
-        receive(ZipEntry(Member(name: clone(rec.name), kind: rec.kind, method: rec.method,
-            size: decoded.size)))?
+        receive(ZipEntry(
+            Member(name: clone(rec.name), kind: rec.kind, method: rec.method, size: decoded.size)))?
         let mut at = 0u64
         while at < decoded.size {
             limits.step(mut budget)?
