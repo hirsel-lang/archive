@@ -164,8 +164,13 @@ fn write_files(inputs: List[Input], caps: limits.Limits, force_zip64: bool,
         let mut data: Bytes = list.new()
         match input.method {
             Store => (),
-            Deflate => std.flate.encode(mut data, Raw, input.body, 6),
-            Zstd => std.zstd.encode(mut data, input.body, 1),
+            Deflate => std.flate.encode(
+                mut data,
+                Raw,
+                input.body,
+                option.unwrap(std.flate.checked_level(6)),
+            ),
+            Zstd => std.zstd.encode(mut data, input.body, option.unwrap(std.zstd.checked_level(1))),
         }
         let body = if input.method == Store {
             view input.body
