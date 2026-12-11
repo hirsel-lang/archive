@@ -6,18 +6,28 @@ fn sha256_prefix(data: Bytes) -> String {
     std.sha256.add(mut h, data, 0, list.len(data))
     let digest = std.sha256.finish(h)
     let mut out: Bytes = list.with_capacity(16)
-    std.hex.append_from(mut out, 8, scoped fn(i: u64) -> u8 {
-        digest[i]
-    })
+    std.hex.append_from(
+        mut out,
+        8,
+        scoped fn(i: u64) -> u8 {
+            digest[i]
+        },
+    )
     result.unwrap(string.from_utf8(take out))
 }
 
 fn tar_result(data: Bytes, caps: limits.Limits) -> Result[(), limits.Error] waits {
-    tar.read(list.len(data), caps, 0, scoped fn(at: u64, n: u64) -> Result[Bytes, limits.Error] {
-        range(data, at, n)
-    }, scoped fn(_event: tar.Event) -> Result[(), limits.Error] {
-        Ok(())
-    })
+    tar.read(
+        list.len(data),
+        caps,
+        0,
+        scoped fn(at: u64, n: u64) -> Result[Bytes, limits.Error] {
+            range(data, at, n)
+        },
+        scoped fn(_event: tar.Event) -> Result[(), limits.Error] {
+            Ok(())
+        },
+    )
 }
 
 type TarGot {
@@ -40,34 +50,57 @@ fn collect_tar(data: Bytes) -> Result[List[TarGot], limits.Error] waits {
     let mut cur_size = 0u64
     let mut cur_body: Bytes = list.new()
     let mut active = false
-    tar.read(list.len(data), limits.defaults(), 0, scoped fn(at: u64, n: u64) -> Result[Bytes,
-        limits.Error] {
-        range(data, at, n)
-    }, scoped fn(event: tar.Event) -> Result[(), limits.Error] {
-        match event {
-            TarEntry(m) => {
-                if active {
-                    list.push(mut rows, TarGot(name: clone(cur_name), kind: cur_kind,
-                        link_name: clone(cur_link), seconds: cur_sec, nanos: cur_ns,
-                        body_sha: sha256_prefix(cur_body), size: cur_size))
-                    list.clear(mut cur_body)
-                }
-                cur_name = clone(m.name)
-                cur_kind = m.kind
-                cur_link = clone(m.link_name)
-                cur_sec = m.mtime.seconds
-                cur_ns = m.mtime.nanos
-                cur_size = m.size
-                active = true
-            },
-            TarData(chunk) => list.append(mut cur_body, chunk),
-        }
-        Ok(())
-    })?
+    tar.read(
+        list.len(data),
+        limits.defaults(),
+        0,
+        scoped fn(at: u64, n: u64) -> Result[Bytes, limits.Error] {
+            range(data, at, n)
+        },
+        scoped fn(event: tar.Event) -> Result[(), limits.Error] {
+            match event {
+                TarEntry(m) => {
+                    if active {
+                        list.push(
+                            mut rows,
+                            TarGot(
+                                name: clone(cur_name),
+                                kind: cur_kind,
+                                link_name: clone(cur_link),
+                                seconds: cur_sec,
+                                nanos: cur_ns,
+                                body_sha: sha256_prefix(cur_body),
+                                size: cur_size,
+                            ),
+                        )
+                        list.clear(mut cur_body)
+                    }
+                    cur_name = clone(m.name)
+                    cur_kind = m.kind
+                    cur_link = clone(m.link_name)
+                    cur_sec = m.mtime.seconds
+                    cur_ns = m.mtime.nanos
+                    cur_size = m.size
+                    active = true
+                },
+                TarData(chunk) => list.append(mut cur_body, chunk),
+            }
+            Ok(())
+        },
+    )?
     if active {
-        list.push(mut rows, TarGot(name: clone(cur_name), kind: cur_kind, link_name: clone(
-            cur_link), seconds: cur_sec, nanos: cur_ns, body_sha: sha256_prefix(cur_body),
-            size: cur_size))
+        list.push(
+            mut rows,
+            TarGot(
+                name: clone(cur_name),
+                kind: cur_kind,
+                link_name: clone(cur_link),
+                seconds: cur_sec,
+                nanos: cur_ns,
+                body_sha: sha256_prefix(cur_body),
+                size: cur_size,
+            ),
+        )
     }
     Ok(take rows)
 }
@@ -86,29 +119,48 @@ fn collect_zip(data: Bytes) -> Result[List[ZipGot], limits.Error] waits {
     let mut cur_size = 0u64
     let mut cur_body: Bytes = list.new()
     let mut active = false
-    zip.read(list.len(data), limits.defaults(), 0, scoped fn(at: u64, n: u64) -> Result[Bytes,
-        limits.Error] {
-        range(data, at, n)
-    }, scoped fn(event: zip.Event) -> Result[(), limits.Error] {
-        match event {
-            ZipEntry(m) => {
-                if active {
-                    list.push(mut rows, ZipGot(name: clone(cur_name), kind: cur_kind,
-                        size: cur_size, body_sha: sha256_prefix(cur_body)))
-                    list.clear(mut cur_body)
-                }
-                cur_name = clone(m.name)
-                cur_kind = m.kind
-                cur_size = m.size
-                active = true
-            },
-            ZipData(chunk) => list.append(mut cur_body, chunk),
-        }
-        Ok(())
-    })?
+    zip.read(
+        list.len(data),
+        limits.defaults(),
+        0,
+        scoped fn(at: u64, n: u64) -> Result[Bytes, limits.Error] {
+            range(data, at, n)
+        },
+        scoped fn(event: zip.Event) -> Result[(), limits.Error] {
+            match event {
+                ZipEntry(m) => {
+                    if active {
+                        list.push(
+                            mut rows,
+                            ZipGot(
+                                name: clone(cur_name),
+                                kind: cur_kind,
+                                size: cur_size,
+                                body_sha: sha256_prefix(cur_body),
+                            ),
+                        )
+                        list.clear(mut cur_body)
+                    }
+                    cur_name = clone(m.name)
+                    cur_kind = m.kind
+                    cur_size = m.size
+                    active = true
+                },
+                ZipData(chunk) => list.append(mut cur_body, chunk),
+            }
+            Ok(())
+        },
+    )?
     if active {
-        list.push(mut rows, ZipGot(name: clone(cur_name), kind: cur_kind, size: cur_size,
-            body_sha: sha256_prefix(cur_body)))
+        list.push(
+            mut rows,
+            ZipGot(
+                name: clone(cur_name),
+                kind: cur_kind,
+                size: cur_size,
+                body_sha: sha256_prefix(cur_body),
+            ),
+        )
     }
     Ok(take rows)
 }
@@ -117,10 +169,16 @@ fn collect_zip(data: Bytes) -> Result[List[ZipGot], limits.Error] waits {
 fn go_tar_conformance_and_adversarial() -> Result[(), ()] waits {
     // 1. USTAR prefix + name joining (go ustar.tar).
     let ustar = result.unwrap(collect_tar(go_tar_ustar()))
-    check(list.len(ustar) == 1 && ustar[0].name ==
-        b"longname/longname/longname/longname/longname/longname/longname/longname/longname/longname/longname/longname/longname/longname/longname/file.txt" &&
-        ustar[0].kind == Regular && ustar[0].size == 6 && ustar[0].seconds == 1360135598 &&
-        ustar[0].body_sha == "5891b5b522d5df08", "Go ustar.tar mismatch")
+    check(
+        list.len(ustar) == 1
+            && ustar[0].name
+                == b"longname/longname/longname/longname/longname/longname/longname/longname/longname/longname/longname/longname/longname/longname/longname/file.txt"
+            && ustar[0].kind == Regular
+            && ustar[0].size == 6
+            && ustar[0].seconds == 1360135598
+            && ustar[0].body_sha == "5891b5b522d5df08",
+        "Go ustar.tar mismatch",
+    )
     // 2. USTAR regular file (go ustar-file-reg.tar).
     // Hirsel-is-better: Go's fixture omits the POSIX two-zero-block EOF trailer, so Hirsel
     // strictly rejects the raw unterminated stream as Truncated; appending the POSIX 1024-byte
@@ -134,82 +192,156 @@ fn go_tar_conformance_and_adversarial() -> Result[(), ()] waits {
     list.fill(mut eof_blocks, 1024, 0u8)
     list.append(mut reg_terminated, take eof_blocks)
     let reg = result.unwrap(collect_tar(reg_terminated))
-    check(list.len(reg) == 1 && reg[0].name == b"foo" && reg[0].size == 684 && reg[0].seconds ==
-        1442282516 && reg[0].body_sha == "f263f5b85a373536", "Go ustar-file-reg.tar mismatch")
+    check(
+        list.len(reg) == 1
+            && reg[0].name == b"foo"
+            && reg[0].size == 684
+            && reg[0].seconds == 1442282516
+            && reg[0].body_sha == "f263f5b85a373536",
+        "Go ustar-file-reg.tar mismatch",
+    )
     // 3. Regular file + folder (go file-and-dir.tar).
     let fd = result.unwrap(collect_tar(go_tar_file_and_dir()))
-    check(list.len(fd) == 2 && fd[0].name == b"small.txt" && fd[0].kind == Regular &&
-        fd[0].body_sha == "cf19779e5e822d61" && fd[1].name == b"dir/" && fd[1].kind == Folder &&
-        fd[1].size == 0, "Go file-and-dir.tar mismatch")
+    check(
+        list.len(fd) == 2
+            && fd[0].name == b"small.txt"
+            && fd[0].kind == Regular
+            && fd[0].body_sha == "cf19779e5e822d61"
+            && fd[1].name == b"dir/"
+            && fd[1].kind == Folder
+            && fd[1].size == 0,
+        "Go file-and-dir.tar mismatch",
+    )
     // 4. PAX long directory path with trailing slash (go trailing-slash.tar).
     let ts = result.unwrap(collect_tar(go_tar_trailing_slash()))
-    check(list.len(ts) == 1 && ts[0].kind == Folder && list.len(ts[0].name) == 300 && ts[0].size ==
-        0, "Go trailing-slash.tar mismatch")
+    check(
+        list.len(ts) == 1 && ts[0].kind == Folder && list.len(ts[0].name) == 300 && ts[0].size == 0,
+        "Go trailing-slash.tar mismatch",
+    )
     // 5. PAX long path, long linkpath, and nanosecond mtimes (go pax.tar).
     let pax = result.unwrap(collect_tar(go_tar_pax()))
-    check(list.len(pax) == 2 && pax[0].kind == Regular && pax[0].size == 7 && pax[0].seconds ==
-        1350244992 && pax[0].nanos == 23960108 && pax[0].body_sha == "cf4f2333b1a9c3a8",
-        "Go pax.tar member 0 mismatch")
-    check(pax[1].name == b"a/b" && pax[1].kind == SymbolicLink && list.len(pax[1].link_name) ==
-        192 && pax[1].seconds == 1350266320 && pax[1].nanos == 910238425,
-        "Go pax.tar member 1 mismatch")
+    check(
+        list.len(pax) == 2
+            && pax[0].kind == Regular
+            && pax[0].size == 7
+            && pax[0].seconds == 1350244992
+            && pax[0].nanos == 23960108
+            && pax[0].body_sha == "cf4f2333b1a9c3a8",
+        "Go pax.tar member 0 mismatch",
+    )
+    check(
+        pax[1].name == b"a/b"
+            && pax[1].kind == SymbolicLink
+            && list.len(pax[1].link_name) == 192
+            && pax[1].seconds == 1350266320
+            && pax[1].nanos == 910238425,
+        "Go pax.tar member 1 mismatch",
+    )
     // 6. PAX unknown/custom records (go pax-records.tar) and xattrs + nanosecond mtimes (xattrs.tar).
     let pr = result.unwrap(collect_tar(go_tar_pax_records()))
-    check(list.len(pr) == 1 && pr[0].name == b"file" && pr[0].size == 0,
-        "Go pax-records.tar mismatch")
+    check(
+        list.len(pr) == 1 && pr[0].name == b"file" && pr[0].size == 0,
+        "Go pax-records.tar mismatch",
+    )
     let xa = result.unwrap(collect_tar(go_tar_xattrs()))
-    check(list.len(xa) == 2 && xa[0].name == b"small.txt" && xa[0].seconds == 1386065770 &&
-        xa[0].nanos == 448252320 && xa[0].body_sha == "cf19779e5e822d61" && xa[1].name ==
-        b"small2.txt" && xa[1].seconds == 1386065770 && xa[1].nanos == 449252304 &&
-        xa[1].body_sha == "3958356ff8cf9774", "Go xattrs.tar mismatch")
+    check(
+        list.len(xa) == 2
+            && xa[0].name == b"small.txt"
+            && xa[0].seconds == 1386065770
+            && xa[0].nanos == 448252320
+            && xa[0].body_sha == "cf19779e5e822d61"
+            && xa[1].name == b"small2.txt"
+            && xa[1].seconds == 1386065770
+            && xa[1].nanos == 449252304
+            && xa[1].body_sha == "3958356ff8cf9774",
+        "Go xattrs.tar mismatch",
+    )
     // 7. USTAR regular files + safe relative symlink (go writer.tar).
     let wr = result.unwrap(collect_tar(go_tar_writer()))
-    check(list.len(wr) == 3 && wr[0].name == b"small.txt" && wr[1].name == b"small2.txt" &&
-        wr[2].name == b"link.txt" && wr[2].kind == SymbolicLink && wr[2].link_name == b"small.txt",
-        "Go writer.tar mismatch")
+    check(
+        list.len(wr) == 3
+            && wr[0].name == b"small.txt"
+            && wr[1].name == b"small2.txt"
+            && wr[2].name == b"link.txt"
+            && wr[2].kind == SymbolicLink
+            && wr[2].link_name == b"small.txt",
+        "Go writer.tar mismatch",
+    )
     // 8. Hirsel-is-better strict format/feature refusals:
     // Non-USTAR/PAX (GNU, V7), hard links, and sparse PAX archives are explicitly Unsupported.
     let caps = limits.defaults()
     check(tar_result(go_tar_gnu(), caps) == Error(Unsupported), "GNU tar must refuse Unsupported")
     check(tar_result(go_tar_v7(), caps) == Error(Unsupported), "V7 tar must refuse Unsupported")
-    check(tar_result(go_tar_hardlink(), caps) == Error(Unsupported),
-        "TAR hardlink must refuse Unsupported")
-    check(tar_result(go_tar_pax_sparse_data(), caps) == Error(Unsupported),
-        "PAX sparse data must refuse Unsupported")
-    check(tar_result(go_tar_pax_sparse_hole(), caps) == Error(Unsupported),
-        "PAX sparse hole must refuse Unsupported")
+    check(
+        tar_result(go_tar_hardlink(), caps) == Error(Unsupported),
+        "TAR hardlink must refuse Unsupported",
+    )
+    check(
+        tar_result(go_tar_pax_sparse_data(), caps) == Error(Unsupported),
+        "PAX sparse data must refuse Unsupported",
+    )
+    check(
+        tar_result(go_tar_pax_sparse_hole(), caps) == Error(Unsupported),
+        "PAX sparse hole must refuse Unsupported",
+    )
     // 9. Corrupt PAX / malformed headers / Go issue regressions.
-    check(tar_result(go_tar_pax_bad_hdr(), caps) == Error(Invalid),
-        "corrupt PAX header must refuse Invalid")
-    check(tar_result(go_tar_pax_bad_mtime(), caps) == Error(Invalid),
-        "malformed PAX mtime must refuse Invalid")
-    check(tar_result(go_tar_pax_dangling(), caps) == Error(Truncated),
-        "unterminated dangling PAX header must refuse Truncated")
+    check(
+        tar_result(go_tar_pax_bad_hdr(), caps) == Error(Invalid),
+        "corrupt PAX header must refuse Invalid",
+    )
+    check(
+        tar_result(go_tar_pax_bad_mtime(), caps) == Error(Invalid),
+        "malformed PAX mtime must refuse Invalid",
+    )
+    check(
+        tar_result(go_tar_pax_dangling(), caps) == Error(Truncated),
+        "unterminated dangling PAX header must refuse Truncated",
+    )
     let mut dangling_eof = go_tar_pax_dangling()
     let mut dangling_zeros: Bytes = list.new()
     list.fill(mut dangling_zeros, 1024, 0u8)
     list.append(mut dangling_eof, take dangling_zeros)
-    check(tar_result(dangling_eof, caps) == Error(Invalid),
-        "dangling PAX header before EOF zero blocks must refuse Invalid")
-    check(tar_result(go_tar_pax_nul_path(), caps) == Error(UnsafePath),
-        "PAX NUL path must refuse UnsafePath")
-    check(tar_result(go_tar_issue10968(), caps) == Error(Invalid),
-        "Go issue10968 (non-octal base-256 checksum) must refuse Invalid")
-    check(tar_result(go_tar_issue11169(), caps) == Error(Invalid),
-        "Go issue11169 (non-zero byte after NUL in checksum) must refuse Invalid")
-    check(tar_result(go_tar_issue12435(), caps) == Error(Checksum),
-        "Go issue12435 (zero checksum mismatch) must refuse Checksum")
+    check(
+        tar_result(dangling_eof, caps) == Error(Invalid),
+        "dangling PAX header before EOF zero blocks must refuse Invalid",
+    )
+    check(
+        tar_result(go_tar_pax_nul_path(), caps) == Error(UnsafePath),
+        "PAX NUL path must refuse UnsafePath",
+    )
+    check(
+        tar_result(go_tar_issue10968(), caps) == Error(Invalid),
+        "Go issue10968 (non-octal base-256 checksum) must refuse Invalid",
+    )
+    check(
+        tar_result(go_tar_issue11169(), caps) == Error(Invalid),
+        "Go issue11169 (non-zero byte after NUL in checksum) must refuse Invalid",
+    )
+    check(
+        tar_result(go_tar_issue12435(), caps) == Error(Checksum),
+        "Go issue12435 (zero checksum mismatch) must refuse Checksum",
+    )
     // 10. Path traversal and symlink escape refusals (Hirsel-is-better: always enforced, no bypass).
-    check(tar_result(go_tar_traversal_dotdot(), caps) == Error(UnsafePath),
-        "TAR ../foo traversal must refuse UnsafePath")
-    check(tar_result(go_tar_traversal_abs(), caps) == Error(UnsafePath),
-        "TAR /foo absolute path must refuse UnsafePath")
-    check(tar_result(go_tar_traversal_nested(), caps) == Error(UnsafePath),
-        "TAR nested .. traversal must refuse UnsafePath")
-    check(tar_result(go_tar_symlink_escape(), caps) == Error(UnsafeLink),
-        "TAR ../secret symlink must refuse UnsafeLink")
-    check(tar_result(go_tar_symlink_abs(), caps) == Error(UnsafeLink),
-        "TAR /etc/passwd symlink must refuse UnsafeLink")
+    check(
+        tar_result(go_tar_traversal_dotdot(), caps) == Error(UnsafePath),
+        "TAR ../foo traversal must refuse UnsafePath",
+    )
+    check(
+        tar_result(go_tar_traversal_abs(), caps) == Error(UnsafePath),
+        "TAR /foo absolute path must refuse UnsafePath",
+    )
+    check(
+        tar_result(go_tar_traversal_nested(), caps) == Error(UnsafePath),
+        "TAR nested .. traversal must refuse UnsafePath",
+    )
+    check(
+        tar_result(go_tar_symlink_escape(), caps) == Error(UnsafeLink),
+        "TAR ../secret symlink must refuse UnsafeLink",
+    )
+    check(
+        tar_result(go_tar_symlink_abs(), caps) == Error(UnsafeLink),
+        "TAR /etc/passwd symlink must refuse UnsafeLink",
+    )
     Ok(())
 }
 
@@ -217,80 +349,152 @@ fn go_tar_conformance_and_adversarial() -> Result[(), ()] waits {
 fn go_zip_conformance_and_adversarial() -> Result[(), ()] waits {
     // 1. Standard Deflate + Store (go test.zip).
     let tz = result.unwrap(collect_zip(go_zip_test()))
-    check(list.len(tz) == 2 && tz[0].name == b"test.txt" && tz[0].size == 26 && tz[0].body_sha ==
-        "3162f80e9db2a1c7" && tz[1].name == b"gophercolor16x16.png" && tz[1].size == 785 &&
-        tz[1].body_sha == "f29bb9177d08fb50", "Go test.zip mismatch")
+    check(
+        list.len(tz) == 2
+            && tz[0].name == b"test.txt"
+            && tz[0].size == 26
+            && tz[0].body_sha == "3162f80e9db2a1c7"
+            && tz[1].name == b"gophercolor16x16.png"
+            && tz[1].size == 785
+            && tz[1].body_sha == "f29bb9177d08fb50",
+        "Go test.zip mismatch",
+    )
     // 2. ZIP64 variants (go zip64.zip, zip64-2.zip).
     for z64 in [go_zip_zip64(), go_zip_zip64_2()] {
         let rows = result.unwrap(collect_zip(z64))
-        check(list.len(rows) == 1 && rows[0].name == b"README" && rows[0].size == 36 &&
-            rows[0].body_sha == "4fe4868227663130", "Go ZIP64 mismatch")
+        check(
+            list.len(rows) == 1
+                && rows[0].name == b"README"
+                && rows[0].size == 36
+                && rows[0].body_sha == "4fe4868227663130",
+            "Go ZIP64 mismatch",
+        )
     }
     // 3. Data descriptors with and without PK\x07\x08 signature (dd.zip, go-with/no-datadesc-sig).
     let dd = result.unwrap(collect_zip(go_zip_dd()))
-    check(list.len(dd) == 1 && dd[0].name == b"filename" && dd[0].size == 25 && dd[0].body_sha ==
-        "7d33d9ba6defc9dc", "Go dd.zip mismatch")
+    check(
+        list.len(dd) == 1
+            && dd[0].name == b"filename"
+            && dd[0].size == 25
+            && dd[0].body_sha == "7d33d9ba6defc9dc",
+        "Go dd.zip mismatch",
+    )
     for ddz in [go_zip_datadesc_sig(), go_zip_no_datadesc_sig(), go_zip_crc32_not_streamed()] {
         let rows = result.unwrap(collect_zip(ddz))
-        check(list.len(rows) == 2 && rows[0].name == b"foo.txt" && rows[0].body_sha ==
-            "b5bb9d8014a0f9b1" && rows[1].name == b"bar.txt" && rows[1].body_sha ==
-            "7d865e959b246691", "Go data-descriptor / non-streamed ZIP mismatch")
+        check(
+            list.len(rows) == 2
+                && rows[0].name == b"foo.txt"
+                && rows[0].body_sha == "b5bb9d8014a0f9b1"
+                && rows[1].name == b"bar.txt"
+                && rows[1].body_sha == "7d865e959b246691",
+            "Go data-descriptor / non-streamed ZIP mismatch",
+        )
     }
     // 4. Directories, Unix/WinXP attributes, UTF-8 names, compressed 0-byte dir, safe symlink.
     let sub = result.unwrap(collect_zip(go_zip_subdir()))
-    check(list.len(sub) == 3 && sub[0].name == b"a/" && sub[0].kind == Folder && sub[1].name ==
-        b"a/b/" && sub[1].kind == Folder && sub[2].name == b"a/b/c" && sub[2].kind == Regular,
-        "Go subdir.zip mismatch")
+    check(
+        list.len(sub) == 3
+            && sub[0].name == b"a/"
+            && sub[0].kind == Folder
+            && sub[1].name == b"a/b/"
+            && sub[1].kind == Folder
+            && sub[2].name == b"a/b/c"
+            && sub[2].kind == Regular,
+        "Go subdir.zip mismatch",
+    )
     for uz in [go_zip_unix(), go_zip_winxp()] {
         let rows = result.unwrap(collect_zip(uz))
-        check(list.len(rows) == 4 && rows[0].name == b"hello" && rows[0].body_sha ==
-            "6536d4feae10cf69" && rows[1].name == b"dir/bar" && rows[1].body_sha ==
-            "39dd73e4dae46b50" && rows[2].name == b"dir/empty/" && rows[2].kind == Folder &&
-            rows[3].name == b"readonly" && rows[3].body_sha == "779ea758cdca523b",
-            "Go unix/winxp.zip mismatch")
+        check(
+            list.len(rows) == 4
+                && rows[0].name == b"hello"
+                && rows[0].body_sha == "6536d4feae10cf69"
+                && rows[1].name == b"dir/bar"
+                && rows[1].body_sha == "39dd73e4dae46b50"
+                && rows[2].name == b"dir/empty/"
+                && rows[2].kind == Folder
+                && rows[3].name == b"readonly"
+                && rows[3].body_sha == "779ea758cdca523b",
+            "Go unix/winxp.zip mismatch",
+        )
     }
     for u8z in [go_zip_utf8_infozip(), go_zip_utf8_7zip()] {
         let rows = result.unwrap(collect_zip(u8z))
-        check(list.len(rows) == 1 && rows[0].name == b"\xe4\xb8\x96\xe7\x95\x8c",
-            "Go UTF-8 ZIP name mismatch")
+        check(
+            list.len(rows) == 1 && rows[0].name == b"\xe4\xb8\x96\xe7\x95\x8c",
+            "Go UTF-8 ZIP name mismatch",
+        )
     }
     let cdir = result.unwrap(collect_zip(go_zip_compressed_dir()))
-    check(list.len(cdir) == 2 && cdir[0].name == b"META-INF/" && cdir[0].kind == Folder &&
-        cdir[0].size == 0 && cdir[1].name == b"META-INF/MANIFEST.MF" && cdir[1].size == 60 &&
-        cdir[1].body_sha == "98dd2198e80d5d20", "Go TestCompressedDirectory JAR mismatch")
+    check(
+        list.len(cdir) == 2
+            && cdir[0].name == b"META-INF/"
+            && cdir[0].kind == Folder
+            && cdir[0].size == 0
+            && cdir[1].name == b"META-INF/MANIFEST.MF"
+            && cdir[1].size == 60
+            && cdir[1].body_sha == "98dd2198e80d5d20",
+        "Go TestCompressedDirectory JAR mismatch",
+    )
     let sl = result.unwrap(collect_zip(go_zip_safe_symlink()))
-    check(list.len(sl) == 1 && sl[0].name == b"link" && sl[0].kind == SymbolicLink && sl[0].size ==
-        14, "safe relative ZIP symlink mismatch")
+    check(
+        list.len(sl) == 1
+            && sl[0].name == b"link"
+            && sl[0].kind == SymbolicLink
+            && sl[0].size == 14,
+        "safe relative ZIP symlink mismatch",
+    )
     // 5. Adversarial & Hirsel-is-better strict refusals:
     let caps = limits.defaults()
     // Go symlink.zip points to "../target" — Hirsel refuses parent-relative symlink targets.
-    check(zip_result(go_zip_symlink_escape(), caps, 0) == Error(UnsafeLink),
-        "Go symlink.zip (../target) must refuse UnsafeLink")
+    check(
+        zip_result(go_zip_symlink_escape(), caps, 0) == Error(UnsafeLink),
+        "Go symlink.zip (../target) must refuse UnsafeLink",
+    )
     // Go CVE-2021-27919 ("../test.txt") and traversal paths — always refused without opt-out.
-    check(zip_result(go_zip_cve_2021_27919(), caps, 0) == Error(UnsafePath),
-        "CVE-2021-27919 must refuse UnsafePath")
-    check(zip_result(go_zip_traversal_backslash(), caps, 0) == Error(UnsafePath),
-        "ZIP backslash path must refuse UnsafePath")
-    check(zip_result(go_zip_traversal_abs(), caps, 0) == Error(UnsafePath),
-        "ZIP absolute path must refuse UnsafePath")
+    check(
+        zip_result(go_zip_cve_2021_27919(), caps, 0) == Error(UnsafePath),
+        "CVE-2021-27919 must refuse UnsafePath",
+    )
+    check(
+        zip_result(go_zip_traversal_backslash(), caps, 0) == Error(UnsafePath),
+        "ZIP backslash path must refuse UnsafePath",
+    )
+    check(
+        zip_result(go_zip_traversal_abs(), caps, 0) == Error(UnsafePath),
+        "ZIP absolute path must refuse UnsafePath",
+    )
     // Go CVE-2021-33196 (1<<128 - 1 files) & BaseOffsetPlusOverflow — refused before allocation.
-    check(zip_result(go_zip_cve_2021_33196(), caps, 0) != Ok(()),
-        "CVE-2021-33196 huge entry count must be refused")
-    check(zip_result(go_zip_base_offset_overflow(), caps, 0) != Ok(()),
-        "TestBaseOffsetPlusOverflow must be refused")
+    check(
+        zip_result(go_zip_cve_2021_33196(), caps, 0) != Ok(()),
+        "CVE-2021-33196 huge entry count must be refused",
+    )
+    check(
+        zip_result(go_zip_base_offset_overflow(), caps, 0) != Ok(()),
+        "TestBaseOffsetPlusOverflow must be refused",
+    )
     // Corrupt EOCD/directory & polyglot prefix/trailing-junk (Hirsel strictly rejects polyglots).
-    check(zip_result(go_zip_comment_truncated(), caps, 0) != Ok(()),
-        "comment-truncated.zip must be refused")
+    check(
+        zip_result(go_zip_comment_truncated(), caps, 0) != Ok(()),
+        "comment-truncated.zip must be refused",
+    )
     check(zip_result(go_zip_badbase(), caps, 0) != Ok(()), "test-badbase.zip must be refused")
     check(zip_result(go_zip_baddirsz(), caps, 0) != Ok(()), "test-baddirsz.zip must be refused")
-    check(zip_result(go_zip_prefix_polyglot(), caps, 0) != Ok(()),
-        "test-prefix.zip polyglot prefix must be refused")
-    check(zip_result(go_zip_trailing_junk(), caps, 0) != Ok(()),
-        "test-trailing-junk.zip polyglot suffix must be refused")
+    check(
+        zip_result(go_zip_prefix_polyglot(), caps, 0) != Ok(()),
+        "test-prefix.zip polyglot prefix must be refused",
+    )
+    check(
+        zip_result(go_zip_trailing_junk(), caps, 0) != Ok(()),
+        "test-trailing-junk.zip polyglot suffix must be refused",
+    )
     // Zip bombs: overlapping local header offsets & >256:1 deflate compression ratio.
-    check(zip_result(go_zip_overlap_bomb(), caps, 0) == Error(Overlap),
-        "overlapping local headers must refuse Overlap")
-    check(zip_result(go_zip_ratio_bomb(), caps, 0) == Error(RatioLimit),
-        "high-ratio deflate bomb must refuse RatioLimit")
+    check(
+        zip_result(go_zip_overlap_bomb(), caps, 0) == Error(Overlap),
+        "overlapping local headers must refuse Overlap",
+    )
+    check(
+        zip_result(go_zip_ratio_bomb(), caps, 0) == Error(RatioLimit),
+        "high-ratio deflate bomb must refuse RatioLimit",
+    )
     Ok(())
 }
