@@ -64,7 +64,7 @@ fn pax_record(mut out: Bytes, key: Bytes, data: Bytes) {
         power *= 10
     }
     let mut len = string.new()
-    string.push_u64(mut len, base + width)
+    string.push(mut len, "\(base + width)")
     list.append(mut out, string.as_bytes(len))
     list.push(mut out, 32)
     list.append(mut out, key)
@@ -75,7 +75,7 @@ fn pax_record(mut out: Bytes, key: Bytes, data: Bytes) {
 
 fn decimal_bytes(n: u64) -> Bytes {
     let mut s = string.new()
-    string.push_u64(mut s, n)
+    string.push(mut s, "\(n)")
     string.into_bytes(take s)
 }
 
@@ -94,7 +94,7 @@ fn time_bytes(time: Time) -> Bytes {
     } else {
         int.narrow(time.seconds)
     }
-    string.push_u64(mut s, whole)
+    string.push(mut s, "\(whole)")
     if nanos != 0 {
         string.push_char(mut s, '.')
         let mut scale = 100000000u32
