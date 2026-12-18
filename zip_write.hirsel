@@ -162,6 +162,26 @@ fn end_records(count: u64, start: u64, end: u64, wide: bool) -> Bytes {
     take out
 }
 
+const ZSTD_WINDOW_LOG: u8 = 17
+
+const ZSTD_WINDOW: u64 = 131072
+
+fn zstd_encoder(inputs: List[Input], caps: limits.Limits) -> std.zstd.Encoder {
+    let mut largest = 0u64
+    for input in inputs {
+        if input.method == Zstd {
+            largest = order.max(largest, list.len(input.body))
+        }
+    }
+    let profile = std.zstd.Profile(
+        level: option.unwrap(std.zstd.checked_level(1)),
+        window_log: ZSTD_WINDOW_LOG,
+        checksum: true,
+    )
+    let max_input = order.min(largest, order.min(caps.entry_bytes, caps.total_bytes))
+    result.unwrap(std.zstd.try_encoder(profile, max_input))
+}
+
 fn write_files(
     inputs: List[Input],
     caps: limits.Limits,
@@ -175,6 +195,8 @@ fn write_files(
     }
     let mut records: List[Record] = list.with_capacity(count)
     let mut written = 0u64
+    let mut encoder: Option[std.zstd.Encoder] = None
+    let mut data: Bytes = list.new()
     for input in inputs {
         if list.len(input.name) > MAX16 {
             return Error(EntryLimit)
@@ -192,7 +214,7 @@ fn write_files(
         }
         limits.entry(mut budget, size)?
         limits.step(mut budget)?
-        let mut data: Bytes = list.new()
+        list.clear(mut data)
         match input.method {
             Store => (),
             Deflate => std.flate.encode(
@@ -201,7 +223,25 @@ fn write_files(
                 input.body,
                 option.unwrap(std.flate.checked_level(6)),
             ),
-            Zstd => std.zstd.encode(mut data, input.body, option.unwrap(std.zstd.checked_level(1))),
+            Zstd => {
+                // A single-segment frame advertises its size as the window.
+                if order.min(size, ZSTD_WINDOW) > caps.zstd_window_bytes {
+                    return Error(WindowLimit)
+                }
+                let mut e = match replace(mut encoder, None) {
+                    None => zstd_encoder(inputs, caps),
+                    Some(take previous) => take previous,
+                }
+                // Hirsel 0.5 has no encode_bound. Allow the frame header, checksum
+                // and one three-byte raw block header per 128 KiB (including empty).
+                let bound = int.saturating_add(size, 32 + 3 * (size / ZSTD_WINDOW))
+                let limit = order.min(bound, caps.input_bytes - written)
+                list.reserve(mut data, limit)
+                if let Over = std.zstd.encode_bounded(mut e, mut data, input.body, limit) {
+                    return Error(InputLimit)
+                }
+                encoder = Some(take e)
+            },
         }
         let body = if input.method == Store {
             view input.body

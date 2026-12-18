@@ -15,6 +15,11 @@ entry with a descriptor needs its size in a local header or central directory.
 Unix mode information is available only through the central directory.
 `zip.write` emits Store, Deflate or Zstd method 93 in input order, and
 automatically uses ZIP64 at the format's size, offset or count limits.
+Each method 93 entry is an independent level 1 Zstandard frame with content
+size, checksum and no dictionary. The writer reuses one encoder per archive.
+It returns `WindowLimit` before emitting an entry whose advertised window
+(the smaller of the entry size and 128 KiB) exceeds `zstd_window_bytes`.
+The frame also has to fit the remaining `input_bytes` budget.
 
 Both readers use `limits.defaults()` or caller-supplied limits. Pass depth
 zero for the outer archive and increment it when opening an embedded archive.

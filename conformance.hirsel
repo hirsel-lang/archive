@@ -309,3 +309,110 @@ fn archive_conformance() -> Result[(), ()] waits {
     refusals(info, nested_zip())
     Ok(())
 }
+
+fn write_zstd(
+    files: List[zip.Input],
+    caps: limits.Limits,
+    mut output: Bytes,
+) -> Result[u64, limits.Error] waits {
+    zip.write(
+        files,
+        caps,
+        false,
+        scoped fn(chunk: Bytes) -> Result[(), limits.Error] {
+            list.append(mut output, chunk)
+            Ok(())
+        },
+    )
+}
+
+@test
+fn zip_zstd_writer_limits() -> Result[(), ()] waits {
+    let mut files: List[zip.Input] = list.new()
+    list.push(mut files, zip.Input(name: b"z", method: Zstd, body: fixture_text()))
+    let mut caps = limits.defaults()
+    let mut output: Bytes = list.new()
+    caps.zstd_window_bytes = list.len(fixture_text()) - 1
+    check(
+        write_zstd(files, caps, mut output) == Error(WindowLimit) && list.len(output) == 0,
+        "writer emitted a single-segment frame above the reader window",
+    )
+    caps.zstd_window_bytes += 1
+    let size = result.unwrap(write_zstd(files, caps, mut output))
+    check(zip_result(output, caps, 0) == Ok(()), "exact single-segment window")
+    caps.input_bytes = size
+    list.clear(mut output)
+    check(write_zstd(files, caps, mut output) == Ok(size), "exact ZIP wire cap")
+    caps.input_bytes = 1
+    list.clear(mut output)
+    check(
+        write_zstd(files, caps, mut output) == Error(InputLimit) && list.len(output) == 0,
+        "frame cannot fit the remaining wire budget",
+    )
+    Ok(())
+}
+
+@test
+fn zip_zstd_repeated_members() -> Result[(), ()] waits {
+    // Two copies span a block boundary. Keep the ratio under the normal ZIP limit.
+    let mut body: Bytes = list.with_capacity(131074)
+    let mut x = 1u32
+    for _ in 0u64 .. 65537 {
+        x ^= x << 13
+        x ^= x >> 17
+        x ^= x << 5
+        list.push(mut body, int.narrow(x & 255))
+    }
+    let first_half = clone(body)
+    list.append(mut body, first_half)
+    let mut files: List[zip.Input] = list.new()
+    list.push(mut files, zip.Input(name: b"a", method: Zstd, body: clone(body)))
+    list.push(mut files, zip.Input(name: b"b", method: Zstd, body: b""))
+    let mut text: Bytes = list.new()
+    for _ in 0u64 .. 128 {
+        list.append(mut text, fixture_text())
+    }
+    list.push(mut files, zip.Input(name: b"c", method: Zstd, body: take text))
+    list.push(mut files, zip.Input(name: b"d", method: Zstd, body: take body))
+    let mut caps = limits.defaults()
+    caps.zstd_window_bytes = 131072
+    let mut output: Bytes = list.new()
+    let size = result.unwrap(write_zstd(files, caps, mut output))
+    let mut at = 0u64
+    let mut expected: List[Expected] = list.new()
+    for file in files {
+        let packed: u32 = list.word_le(output, at + 18)
+        let start = at + 31
+        at = start + int.widen(packed)
+        let frame = list.slice(output, start, at)
+        let info = result.unwrap(std.zstd.frame_info(frame))
+        let n = list.len(file.body)
+        check(
+            info.window == order.min(n, 131072)
+                && info.checksum
+                && info.dictionary_id == None
+                && info.content_size == Some(n)
+                && info.frame_len == list.len(frame),
+            "method 93 must contain one bounded checksummed frame",
+        )
+        if file.name == b"c" {
+            check(list.len(frame) < n, "repeated text was not compressed")
+        }
+        let mut fresh: Bytes = list.new()
+        std.zstd.encode(mut fresh, file.body, option.unwrap(std.zstd.checked_level(1)))
+        check(frame == fresh, "reused and fresh frames differ")
+        list.push(mut expected, Expected(name: clone(file.name), body: clone(file.body)))
+    }
+    read_zip(output, expected, false, 0)
+    read_zip(clone(list.slice(output, 0, at)), expected, true, 0)
+    check(size == list.len(output) && zip_result(output, caps, 0) == Ok(()), "exact ZIP window")
+    output[at - 1] ^= 1
+    check(zip_result(output, caps, 0) == Error(Invalid), "corrupted Zstandard checksum")
+    caps.zstd_window_bytes -= 1
+    list.clear(mut output)
+    check(
+        write_zstd(files, caps, mut output) == Error(WindowLimit) && list.len(output) == 0,
+        "writer ignored the multi-block window limit",
+    )
+    Ok(())
+}
