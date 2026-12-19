@@ -31,7 +31,76 @@ existing symlinks. The readers reject absolute and parent-relative symlink
 targets. TAR hard links and special file types, encrypted ZIP entries and
 multi-disk ZIP files are unsupported.
 
+## Unix archives and Debian packages
+
+`ar.read(bytes, caps)` returns members in wire order, including their name,
+body, mode, owner IDs and timestamp. It skips symbol indexes, resolves GNU
+`//` table references at name boundaries, and removes BSD `#1/` inline names
+and their NUL padding from the body. It checks numeric fields, exact body
+sizes and the newline after an odd-sized record. Thin archives are unsupported.
+
+`ar.file(name, body)` sets mode 0644 and zero owner IDs and timestamp.
+`ar.write(members, format, caps)` preserves order and metadata. Choose
+`Gnu` for a long-name table, `Bsd` for aligned inline names or `Common` for
+plain names up to 16 bytes. The writer emits no linker symbol index.
+
+`ar.deb(bytes, caps)` inspects the three-member Debian 2.0 layout. It checks
+the version, order and TAR suffixes and returns the encoded `control` and
+`data` members. `ar.write_deb` takes these members and builds the envelope.
+For an XZ payload, pass the member body to `xz.decode`. TAR inspection is
+a separate step. Packages with extra members fall outside this profile.
+
+## Extraction preflight
+
+Use `safe_extract.inspect_tar`, `inspect_zip` or `inspect_ar` with immutable
+bytes and the same `limits.Limits` as the eventual read. Each runs the
+format reader and checks the whole path set before any filesystem work.
+Duplicate paths return `Overlap`. A file or link cannot be used as a parent
+directory, including when a child appears first. Existing TAR and ZIP
+readers retain their stricter spelling rules and TAR still refuses hard links.
+
+For a separate entry feed, use `safe_extract.new(ExtractLimits(...))` and
+call `safe_extract.entry` with the name, kind, link target (empty for ordinary
+entries), expanded size and packed size. It returns the normalized relative
+path and charges the count, total bytes and per-entry expansion ratio.
+Hard links must refer to an earlier regular file. Supply verified sizes and
+enforce the limits while decoding any untrusted compressed data.
+
+`safe_extract.safe_path(name, depth)` drops repeated separators and single
+dots. It rejects empty results, absolute paths, parent components, NUL,
+backslashes, colons and components ending in a space or dot. Comparisons are
+byte-exact. Callers must also handle filesystem aliases such as case folding
+and reserved device names, and open beneath a confined root without following
+existing links. None of these functions writes files.
+
+## XZ
+
+`xz.decode(bytes, caps)` verifies complete XZ streams, including concatenation,
+stream padding, block sizes, index records and backward sizes. Each block
+must have one LZMA2 filter. Both stored and range-coded chunks are supported,
+including probability, property and dictionary resets. Delta and BCJ filter
+chains return `Unsupported`. The decoder accepts check IDs for none, CRC32,
+CRC-64/XZ and SHA-256. A stream with no data check provides no payload
+integrity guarantee. `xz.crc64`, `xz.encode_vli` and `xz.decode_vli` are
+available separately.
+
+Input and total output limits cover all streams. Entry count, entry bytes
+and ratio apply to blocks. Steps count streams, blocks and chunk controls.
+Decoded output supplies dictionary history within the declared window.
+The decoder returns bytes only after all checks pass.
+
 ## Fixture sources
+
+`interop.hirsel` compares the writers to GNU binutils 2.42 `ar rcD`,
+LLVM 18.1.3 `llvm-ar --format=bsd rcD` and dpkg-deb 1.22.6
+`SOURCE_DATE_EPOCH=0 dpkg-deb -Zxz --root-owner-group -b`. The ar inputs are
+`a` with bytes `abc` and `a rather long file name` with bytes `hello`.
+XZ Utils 5.4.5 encoded 300 copies of `archive test\n` with
+`-T1 --block-size=1200 --lzma2=lc=2,lp=2,pb=4` and 9,000 copies of bytes
+0 through 255 with `-T1 --lzma2=dict=64KiB`. The latter continues the
+decoder state across a compressed chunk boundary. See `NOTICES.md` for the
+upstream XZ vectors.
+
 
 The literals in `fixtures.hirsel` are generated archives containing data
 created for this test in this repository. They use the repository's license.

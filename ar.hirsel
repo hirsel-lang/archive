@@ -1,0 +1,346 @@
+//! In-memory Unix archives. Symbol indexes are metadata, never file entries.
+
+pub type Format: key = Gnu | Bsd | Common
+
+pub type Member {
+    name: Bytes,
+    body: Bytes,
+    mode: u64,
+    uid: u64,
+    gid: u64,
+    mtime: u64,
+}
+
+pub fn file(take name: Bytes, take body: Bytes) -> Member {
+    Member(name: take name, body: take body, mode: 420, uid: 0, gid: 0, mtime: 0)
+}
+
+fn trim(data: Bytes, pad: u8) -> u64 {
+    let mut end = list.len(data)
+    while end > 0 && data[end - 1] == pad {
+        end -= 1
+    }
+    end
+}
+
+fn number(data: Bytes, base: u64, blank: bool) -> Result[u64, limits.Error] {
+    let end = trim(data, 32)
+    if end == 0 && !blank {
+        return Error(Invalid)
+    }
+    let mut value = 0u64
+    for i in 0u64 .. end {
+        let c: u64 = int.widen(data[i])
+        if c < 48 || c >= 48 + base {
+            return Error(Invalid)
+        }
+        value = value * base + (c - 48)
+    }
+    Ok(value)
+}
+
+fn valid_name(name: Bytes, depth: u64) -> Result[(), limits.Error] {
+    limits.path(name, depth)?
+    let n = list.len(name)
+    if name[n - 1] == 47 || list.find_byte(name, 0, n, 10) != None() {
+        return Error(UnsafePath)
+    }
+    Ok(())
+}
+
+fn names(table: Bytes, mut budget: limits.Budget) -> Result[Map[u64, Bytes], limits.Error] {
+    let mut offsets: Map[u64, Bytes] = map.new()
+    let mut start = 0u64
+    let n = list.len(table)
+    while start < n {
+        limits.step(mut budget)?
+        if start + 1 == n && table[start] == 10 && n % 2 == 0 {
+            break
+        }
+        let Some(end) = list.find_byte(table, start, n, 10) else {
+            return Error(Invalid)
+        }
+        if end <= start + 1 || table[end - 1] != 47 {
+            return Error(Invalid)
+        }
+        map.insert(mut offsets, start, clone(list.slice(table, start, end - 1)))
+        start = end + 1
+    }
+    Ok(take offsets)
+}
+
+fn member_name(
+    tag: Bytes,
+    body: Bytes,
+    table: Map[u64, Bytes],
+) -> Result[(Bytes, u64), limits.Error] {
+    let n = list.len(tag)
+    if n == 0 {
+        return Error(Invalid)
+    }
+    if n >= 3 && list.slice(tag, 0, 3) == b"#1/" {
+        let len = number(list.slice(tag, 3, n), 10, false)?
+        if len == 0 || len > list.len(body) {
+            return Error(Invalid)
+        }
+        let end = trim(list.slice(body, 0, len), 0)
+        return Ok((clone(list.slice(body, 0, end)), len))
+    }
+    if tag[0] == 47 {
+        let offset = number(list.slice(tag, 1, n), 10, false)?
+        let Some(name) = map.get(table, offset) else {
+            return Error(Invalid)
+        }
+        return Ok((clone(name), 0))
+    }
+    let end = if tag[n - 1] == 47 {
+        n - 1
+    } else {
+        n
+    }
+    Ok((clone(list.slice(tag, 0, end)), 0))
+}
+
+pub fn read(data: Bytes, caps: limits.Limits) -> Result[List[Member], limits.Error] {
+    let n = list.len(data)
+    let mut budget = limits.new_budget(caps, n, 0)?
+    if n < 8 {
+        return Error(Truncated)
+    }
+    if list.slice(data, 0, 8) != b"!<arch>\n" {
+        return Error(Invalid)
+    }
+    let mut result_members: List[Member] = list.new()
+    let mut table: Map[u64, Bytes] = map.new()
+    let mut seen_table = false
+    let mut names_left = caps.input_bytes
+    let mut at = 8u64
+    while at < n {
+        limits.step(mut budget)?
+        if n - at < 60 {
+            return Error(Truncated)
+        }
+        let header = list.slice(data, at, at + 60)
+        if list.slice(header, 58, 60) != b"`\n" {
+            return Error(Invalid)
+        }
+        let tag = list.slice(header, 0, trim(list.slice(header, 0, 16), 32))
+        let special = tag == b"//" || tag == b"/" || tag == b"/SYM64/"
+        let mtime = number(list.slice(header, 16, 28), 10, special)?
+        let gnu = special || (list.len(tag) != 0 && (tag[0] == 47 || tag[list.len(tag) - 1] == 47))
+        let uid = number(list.slice(header, 28, 34), 10, gnu)?
+        let gid = number(list.slice(header, 34, 40), 10, gnu)?
+        let mode = number(list.slice(header, 40, 48), 8, special)?
+        let size = number(list.slice(header, 48, 58), 10, false)?
+        at += 60
+        if size > n - at {
+            return Error(Truncated)
+        }
+        let body = list.slice(data, at, at + size)
+        at += size
+        if size % 2 != 0 {
+            if at == n {
+                return Error(Truncated)
+            }
+            if data[at] != 10 {
+                return Error(Invalid)
+            }
+            at += 1
+        }
+        if tag == b"//" {
+            if seen_table {
+                return Error(Invalid)
+            }
+            seen_table = true
+            table = names(body, mut budget)?
+        } else if !special {
+            let (take name, skip) = member_name(tag, body, table)?
+            if name != b"__.SYMDEF" && name != b"__.SYMDEF SORTED" {
+                if list.len(name) > names_left {
+                    return Error(InputLimit)
+                }
+                names_left -= list.len(name)
+                valid_name(name, caps.depth)?
+                limits.entry(mut budget, size - skip)?
+                limits.ratio(size - skip, size - skip, caps.ratio)?
+                list.push(
+                    mut result_members,
+                    Member(
+                        name: take name,
+                        body: clone(list.slice(body, skip, size)),
+                        mode: mode,
+                        uid: uid,
+                        gid: gid,
+                        mtime: mtime,
+                    ),
+                )
+            }
+        }
+    }
+    Ok(take result_members)
+}
+
+fn digits(value: u64, base: u64) -> Bytes {
+    let mut buf: Inline[u8, 64] = [0; 64]
+    let start = int.radix_digits(value, int.narrow(base), mut buf)
+    clone(bytebuf.view_inline(buf, start, 64))
+}
+
+fn field(mut out: Bytes, data: Bytes, width: u64) -> Result[(), limits.Error] {
+    if list.len(data) > width {
+        return Error(Invalid)
+    }
+    list.append(mut out, data)
+    for _ in list.len(data) .. width {
+        list.push(mut out, 32)
+    }
+    Ok(())
+}
+
+fn header(
+    mut out: Bytes,
+    tag: Bytes,
+    m: Option[(u64, u64, u64, u64)],
+    size: u64,
+    cap: u64,
+) -> Result[(), limits.Error] {
+    if cap - list.len(out) < 60 + size + size % 2 {
+        return Error(InputLimit)
+    }
+    field(mut out, tag, 16)?
+    if let Some((mtime, uid, gid, mode)) = m {
+        field(mut out, digits(mtime, 10), 12)?
+        field(mut out, digits(uid, 10), 6)?
+        field(mut out, digits(gid, 10), 6)?
+        field(mut out, digits(mode, 8), 8)?
+    } else {
+        field(mut out, b"", 32)?
+    }
+    field(mut out, digits(size, 10), 10)?
+    list.append(mut out, b"`\n")
+    Ok(())
+}
+
+fn extended(name: Bytes) -> bool {
+    name == b"#1"
+        || list.len(name) > 15
+        || list.find_byte(name, 0, list.len(name), 32) != None()
+        || list.find_byte(name, 0, list.len(name), 47) != None()
+}
+
+pub fn write(
+    members: List[Member],
+    format: Format,
+    caps: limits.Limits,
+) -> Result[Bytes, limits.Error] {
+    let mut budget = limits.new_budget(caps, 8, 0)?
+    let mut out: Bytes = b"!<arch>\n"
+    let mut table: Bytes = list.new()
+    for m in members {
+        limits.step(mut budget)?
+        valid_name(m.name, caps.depth)?
+        if m.name == b"__.SYMDEF" || m.name == b"__.SYMDEF SORTED" {
+            return Error(Invalid)
+        }
+        limits.entry(mut budget, list.len(m.body))?
+        limits.ratio(list.len(m.body), list.len(m.body), caps.ratio)?
+        if format == Gnu && extended(m.name) {
+            if list.len(m.name) + 2 > caps.input_bytes - list.len(table) {
+                return Error(InputLimit)
+            }
+            list.append(mut table, m.name)
+            list.append(mut table, b"/\n")
+        }
+    }
+    if list.len(table) != 0 {
+        if list.len(table) % 2 != 0 {
+            list.push(mut table, 10)
+        }
+        header(mut out, b"//", None(), list.len(table), caps.input_bytes)?
+        list.append(mut out, table)
+    }
+    let mut offset = 0u64
+    for m in members {
+        let mut tag: Bytes = list.new()
+        let mut size = list.len(m.body)
+        let mut pad = 0u64
+        if format == Bsd {
+            list.append(mut tag, b"#1/")
+            pad = (8 - (list.len(out) + 60 + list.len(m.name)) % 8) % 8
+            list.append(mut tag, digits(list.len(m.name) + pad, 10))
+            size += list.len(m.name) + pad
+        } else if format == Common {
+            if list.len(m.name) > 16 || list.find_byte(m.name, 0, list.len(m.name), 47) != None() {
+                return Error(Invalid)
+            }
+            list.append(mut tag, m.name)
+        } else if extended(m.name) {
+            list.push(mut tag, 47)
+            list.append(mut tag, digits(offset, 10))
+            offset += list.len(m.name) + 2
+        } else {
+            list.append(mut tag, m.name)
+            list.push(mut tag, 47)
+        }
+        header(mut out, tag, Some((m.mtime, m.uid, m.gid, m.mode)), size, caps.input_bytes)?
+        if format == Bsd {
+            list.append(mut out, m.name)
+            for _ in 0u64 .. pad {
+                list.push(mut out, 0)
+            }
+        }
+        list.append(mut out, m.body)
+        if size % 2 != 0 {
+            list.push(mut out, 10)
+        }
+    }
+    Ok(take out)
+}
+
+pub type Deb {
+    control: Member,
+    data: Member,
+}
+
+fn deb_tar(name: Bytes, prefix: Bytes, control: bool) -> bool {
+    let n = list.len(prefix)
+    if list.len(name) < n || list.slice(name, 0, n) != prefix {
+        return false
+    }
+    let suffix = list.slice(name, n, list.len(name))
+    suffix == b""
+        || suffix == b".gz"
+        || suffix == b".xz"
+        || suffix == b".zst"
+        || (!control && (suffix == b".bz2" || suffix == b".lzma"))
+}
+
+pub fn deb(data: Bytes, caps: limits.Limits) -> Result[Deb, limits.Error] {
+    let mut members = read(data, caps)?
+    if list.len(members) != 3
+        || members[0].name != b"debian-binary"
+        || members[0].body != b"2.0\n"
+        || !deb_tar(members[1].name, b"control.tar", true)
+        || !deb_tar(members[2].name, b"data.tar", false) {
+        return Error(Invalid)
+    }
+    let payload = option.unwrap(list.pop(mut members))
+    let control = option.unwrap(list.pop(mut members))
+    Ok(Deb(control: take control, data: take payload))
+}
+
+/// Emit a Debian 2.0 envelope. The caller supplies the two encoded TAR payloads.
+pub fn write_deb(take package: Deb, caps: limits.Limits) -> Result[Bytes, limits.Error] {
+    if !deb_tar(package.control.name, b"control.tar", true)
+        || !deb_tar(package.data.name, b"data.tar", false) {
+        return Error(Invalid)
+    }
+    let mut version = file(b"debian-binary", b"2.0\n")
+    version.mode = 33188
+    let mut members: List[Member] = list.new()
+    list.push(mut members, take version)
+    let Deb(control: take control, data: take data) = take package
+    list.push(mut members, take control)
+    list.push(mut members, take data)
+    write(members, Common, caps)
+}

@@ -1,0 +1,360 @@
+// The probability trees share one allocation. Each length coder has two
+// choices, 16 low and middle trees of 8 nodes, and one high tree of 256.
+const IS_MATCH: u64 = 0
+
+const IS_REP: u64 = 192
+
+const REP0: u64 = 204
+
+const REP1: u64 = 216
+
+const REP2: u64 = 228
+
+const REP_LONG: u64 = 240
+
+const SLOT: u64 = 432
+
+const SPECIAL: u64 = 688
+
+const ALIGN: u64 = 802
+
+const LENGTH: u64 = 818
+
+const REP_LENGTH: u64 = 1332
+
+const LITERAL: u64 = 1846
+
+type Decoder {
+    probs: List[u32],
+    code: u64,
+    width: u64,
+    at: u64,
+    state: u64,
+    reps: Inline[u64, 4],
+    lc: u64,
+    literal_mask: u64,
+    pos_mask: u64,
+}
+
+fn normalize(mut d: Decoder, input: Bytes) -> Result[(), limits.Error] {
+    if d.width < 0x1000000 {
+        if d.at >= list.len(input) {
+            return Error(Truncated)
+        }
+        d.width <<= 8
+        d.code = (d.code << 8) | int.widen(input[d.at])
+        d.at += 1
+    }
+    Ok(())
+}
+
+fn bit(mut d: Decoder, input: Bytes, index: u64) -> Result[u64, limits.Error] {
+    normalize(mut d, input)?
+    let p = d.probs[index]
+    let split = (d.width >> 11) * int.widen(p)
+    if d.code < split {
+        d.width = split
+        d.probs[index] += (2048 - p) >> 5
+        return Ok(0)
+    }
+    d.width -= split
+    d.code -= split
+    d.probs[index] -= p >> 5
+    Ok(1)
+}
+
+fn tree(mut d: Decoder, input: Bytes, base: u64, count: u64) -> Result[u64, limits.Error] {
+    let mut node = 1u64
+    while node < count {
+        node = node * 2 + bit(mut d, input, base + node)?
+    }
+    Ok(node - count)
+}
+
+fn reverse_tree(mut d: Decoder, input: Bytes, base: u64, bits: u64) -> Result[u64, limits.Error] {
+    let mut node = 1u64
+    let mut value = 0u64
+    for i in 0u64 .. bits {
+        let b = bit(mut d, input, base + node)?
+        node = node * 2 + b
+        value |= b << i
+    }
+    Ok(value)
+}
+
+fn length(mut d: Decoder, input: Bytes, base: u64, pos: u64) -> Result[u64, limits.Error] {
+    if bit(mut d, input, base)? == 0 {
+        return Ok(2 + tree(mut d, input, base + 2 + pos * 8, 8)?)
+    }
+    if bit(mut d, input, base + 1)? == 0 {
+        return Ok(10 + tree(mut d, input, base + 130 + pos * 8, 8)?)
+    }
+    Ok(18 + tree(mut d, input, base + 258, 256)?)
+}
+
+fn distance(mut d: Decoder, input: Bytes, len: u64) -> Result[u64, limits.Error] {
+    let slot = tree(mut d, input, SLOT + order.min(len - 2, 3) * 64, 64)?
+    if slot < 4 {
+        return Ok(slot + 1)
+    }
+    let bits = slot / 2 - 1
+    let mut value = 2 + (slot & 1)
+    if slot < 14 {
+        value <<= bits
+        let extra = reverse_tree(mut d, input, SPECIAL + value - slot - 1, bits)?
+        return Ok(value + extra + 1)
+    }
+    for _ in 4u64 .. bits {
+        normalize(mut d, input)?
+        d.width >>= 1
+        value <<= 1
+        if d.code >= d.width {
+            d.code -= d.width
+            value += 1
+        }
+        if d.code >= d.width {
+            return Error(Invalid)
+        }
+    }
+    Ok(value * 16 + reverse_tree(mut d, input, ALIGN, 4)? + 1)
+}
+
+fn literal(mut d: Decoder, input: Bytes, out: Bytes, pos: u64) -> Result[u8, limits.Error] {
+    let n = list.len(out)
+    let prev: u64 = if pos == 0 {
+        0
+    } else {
+        int.widen(out[n - 1])
+    }
+    let context = ((pos & d.literal_mask) << d.lc) + (prev >> (8 - d.lc))
+    let base = LITERAL + context * 768
+    let mut node = 1u64
+    if d.state >= 7 {
+        let prior: u64 = int.widen(out[n - d.reps[0]])
+        let mut shift = 8u64
+        while shift > 0 {
+            shift -= 1
+            let expected = (prior >> shift) & 1
+            let b = bit(mut d, input, base + 256 + expected * 256 + node)?
+            node = node * 2 + b
+            if b != expected {
+                break
+            }
+        }
+    }
+    while node < 256 {
+        node = node * 2 + bit(mut d, input, base + node)?
+    }
+    d.state = if d.state < 4 {
+        0
+    } else if d.state < 10 {
+        d.state - 3
+    } else {
+        d.state - 6
+    }
+    Ok(int.narrow(node - 256))
+}
+
+fn match_length(mut d: Decoder, input: Bytes, pos: u64) -> Result[u64, limits.Error] {
+    let state = d.state
+    if bit(mut d, input, IS_REP + state)? == 0 {
+        let len = length(mut d, input, LENGTH, pos)?
+        let dist = distance(mut d, input, len)?
+        d.reps[3] = d.reps[2]
+        d.reps[2] = d.reps[1]
+        d.reps[1] = d.reps[0]
+        d.reps[0] = dist
+        d.state = if state < 7 {
+            7
+        } else {
+            10
+        }
+        return Ok(len)
+    }
+    if bit(mut d, input, REP0 + state)? == 0 {
+        if bit(mut d, input, REP_LONG + state * 16 + pos)? == 0 {
+            d.state = if state < 7 {
+                9
+            } else {
+                11
+            }
+            return Ok(1)
+        }
+    } else {
+        let mut index: u64 = if bit(mut d, input, REP1 + state)? == 0 {
+            1
+        } else {
+            2 + bit(mut d, input, REP2 + state)?
+        }
+        let dist = d.reps[index]
+        while index > 0 {
+            d.reps[index] = d.reps[index - 1]
+            index -= 1
+        }
+        d.reps[0] = dist
+    }
+    d.state = if state < 7 {
+        8
+    } else {
+        11
+    }
+    length(mut d, input, REP_LENGTH, pos)
+}
+
+fn compressed(
+    mut d: Decoder,
+    input: Bytes,
+    mut out: Bytes,
+    start: u64,
+    dictionary: u64,
+    count: u64,
+) -> Result[(), limits.Error] {
+    if list.len(input) < 5 || input[0] != 0 {
+        return Error(Invalid)
+    }
+    let code: u32 = list.word_be(input, 1)
+    if code == 0xffffffff {
+        return Error(Invalid)
+    }
+    d.at = 5
+    d.code = int.widen(code)
+    d.width = 0xffffffff
+    let end = list.len(out) + count
+    while list.len(out) < end {
+        let pos = list.len(out) - start
+        let context = pos & d.pos_mask
+        let index = IS_MATCH + d.state * 16 + context
+        if bit(mut d, input, index)? == 0 {
+            let b = literal(mut d, input, out, pos)?
+            list.push(mut out, b)
+        } else {
+            let len = match_length(mut d, input, context)?
+            let dist = d.reps[0]
+            if dist > pos || dist > dictionary || len > end - list.len(out) {
+                return Error(Invalid)
+            }
+            for _ in 0u64 .. len {
+                let b = out[list.len(out) - dist]
+                list.push(mut out, b)
+            }
+        }
+    }
+    normalize(mut d, input)?
+    if d.at != list.len(input) || d.code != 0 {
+        return Error(Invalid)
+    }
+    Ok(())
+}
+
+fn reset(mut d: Decoder, properties: u64) -> Result[(), limits.Error] {
+    let lc = properties % 9
+    let lp = properties / 9 % 5
+    let pb = properties / 45
+    if lc + lp > 4 || pb > 4 {
+        return Error(Invalid)
+    }
+    d.lc = lc
+    d.literal_mask = (1u64 << lp) - 1
+    d.pos_mask = (1u64 << pb) - 1
+    d.state = 0
+    d.reps = [1; 4]
+    list.clear(mut d.probs)
+    list.fill(mut d.probs, LITERAL + (768u64 << (lc + lp)), 1024)
+    Ok(())
+}
+
+fn chunk_size(data: Bytes, mut at: u64) -> Result[u64, limits.Error] {
+    if list.len(data) - at < 2 {
+        return Error(Truncated)
+    }
+    let n: u16 = list.word_be(data, at)
+    at += 2
+    Ok(int.widen(n) + 1)
+}
+
+fn chunks(
+    data: Bytes,
+    header: Block,
+    mut out: Bytes,
+    bound: u64,
+    reason: limits.Error,
+    mut budget: limits.Budget,
+) -> Result[u64, limits.Error] {
+    let mut d = Decoder(
+        probs: list.new(),
+        code: 0,
+        width: 0,
+        at: 0,
+        state: 0,
+        reps: [1; 4],
+        lc: 0,
+        literal_mask: 0,
+        pos_mask: 0,
+    )
+    let mut at = 0u64
+    let before = list.len(out)
+    let mut start = before
+    let mut properties: Option[u64] = None()
+    while at < list.len(data) {
+        limits.step(mut budget)?
+        let control: u64 = int.widen(data[at])
+        at += 1
+        if control == 0 {
+            return Ok(at)
+        }
+        if control == 1 || control >= 224 {
+            start = list.len(out)
+            properties = None()
+        } else if at == 1 || (control > 2 && control < 128) {
+            return Error(Invalid)
+        }
+        let mut size = chunk_size(data, mut at)?
+        if control >= 128 {
+            size += (control & 31) << 16
+        }
+        let produced = list.len(out) - before
+        if size > bound - produced {
+            return Error(reason)
+        }
+        if let Some(expected) = header.size {
+            if size > expected - produced {
+                return Error(Invalid)
+            }
+        }
+        if control < 128 {
+            if size > list.len(data) - at {
+                return Error(Truncated)
+            }
+            list.append(mut out, list.slice(data, at, at + size))
+            at += size
+        } else {
+            let packed = chunk_size(data, mut at)?
+            if control >= 192 {
+                if at == list.len(data) {
+                    return Error(Truncated)
+                }
+                properties = Some(int.widen(data[at]))
+                at += 1
+            }
+            let Some(prop) = properties else {
+                return Error(Invalid)
+            }
+            if control >= 160 {
+                reset(mut d, prop)?
+            }
+            if packed > list.len(data) - at {
+                return Error(Truncated)
+            }
+            compressed(
+                mut d,
+                list.slice(data, at, at + packed),
+                mut out,
+                start,
+                header.dictionary,
+                size,
+            )?
+            at += packed
+        }
+    }
+    Error(Truncated)
+}

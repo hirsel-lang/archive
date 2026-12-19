@@ -1,8 +1,7 @@
 # Notices
 
-Archive is under the repository's MIT license. The conformance fixtures are
-archive bytes generated for this repository by the tools documented in
-`README.md`; no tool implementation is vendored here.
+Archive is under the repository's MIT license. See `README.md` for the tools
+used to generate local fixtures.
 
 `docs/prior-art.md` records adaptation of Go standard library archive reader
 behavior and test vectors (`go_vectors.hirsel` and `go_conformance.hirsel`
@@ -37,3 +36,23 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
+
+## Unix archives and path handling
+
+The GNU and BSD layout cases follow the behavior documented in
+[Matthew D. Steele's rust-ar](https://github.com/mdsteele/rust-ar/tree/755fc74)
+(MIT). The extraction tests draw on the
+[Snyk Zip Slip disclosure](https://github.com/snyk/zip-slip-vulnerability/tree/b7d57e4)
+and [tar-rs unpack tests](https://github.com/alexcrichton/tar-rs/tree/345f692)
+(MIT or Apache-2.0). The test archives were generated independently with
+GNU ar, LLVM ar and dpkg-deb.
+
+## XZ
+
+The container follows [The .xz File Format 1.2.1](https://github.com/tukaani-project/xz/blob/59fe283/doc/xz-file-format.txt).
+The Hirsel LZMA2 decoder adapts the range coder, match model and chunk
+state transitions in [XZ Embedded](https://github.com/tukaani-project/xz-embedded/tree/52f2742/linux/lib/xz)
+by Lasse Collin and Igor Pavlov (0BSD). The named fixtures in
+`xz_vectors.hirsel` are from [XZ Utils tests/files](https://github.com/tukaani-project/xz/tree/59fe283/tests/files)
+(0BSD). The remaining XZ fixtures were generated locally with XZ Utils
+or dpkg-deb. No external decoder or tool is needed to run the laws.

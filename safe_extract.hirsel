@@ -1,0 +1,195 @@
+//! Pure extraction preflight. Use the same immutable bytes for the eventual read.
+
+pub type ExtractLimits {
+    entries: u64,
+    total_bytes: u64,
+    ratio: u64,
+    depth: u64,
+}
+
+pub type EntryKind: key = File | Directory | Symlink | Hardlink
+
+type Status: key = Parent | Explicit(EntryKind)
+
+pub opaque type Policy {
+    left: ExtractLimits,
+    paths: Map[(u64, Bytes), (u64, Status)],
+}
+
+pub fn new(caps: ExtractLimits) -> Policy {
+    Policy(left: caps, paths: map.new())
+}
+
+fn policy(caps: limits.Limits) -> Policy {
+    new(ExtractLimits(
+        entries: caps.entries,
+        total_bytes: caps.total_bytes,
+        ratio: caps.ratio,
+        depth: caps.depth,
+    ))
+}
+
+/// Remove empty and current-directory components. Never resolve a parent.
+pub fn safe_path(name: Bytes, depth: u64) -> Result[Bytes, limits.Error] {
+    let n = list.len(name)
+    if n == 0 || name[0] == 47 {
+        return Error(UnsafePath)
+    }
+    let mut path: Bytes = list.new()
+    let mut start = 0u64
+    while start < n {
+        let end = component(name, start)
+        let part = list.slice(name, start, end)
+        if start != end && part != b"." {
+            if list.len(path) != 0 {
+                list.push(mut path, 47)
+            }
+            list.append(mut path, part)
+        }
+        start = end + 1
+    }
+    limits.path(path, depth)?
+    Ok(take path)
+}
+
+/// Hard links must reference an earlier regular file. Symlinks may never be parents.
+pub fn entry(
+    mut state: Policy,
+    name: Bytes,
+    kind: EntryKind,
+    target: Bytes,
+    size: u64,
+    packed: u64,
+) -> Result[Bytes, limits.Error] {
+    if state.left.entries == 0 {
+        return Error(CountLimit)
+    }
+    if size > state.left.total_bytes {
+        return Error(TotalLimit)
+    }
+    limits.ratio(size, packed, state.left.ratio)?
+    let path = safe_path(name, state.left.depth)?
+    if kind == Hardlink || kind == Symlink {
+        limits.link(target, state.left.depth)?
+        if kind == Hardlink && !regular(state, target) {
+            return Error(UnsafeLink)
+        }
+    } else if list.len(target) != 0 {
+        return Error(UnsafeLink)
+    }
+    record(mut state, path, kind, size)?
+    Ok(take path)
+}
+
+fn component(path: Bytes, start: u64) -> u64 {
+    match list.find_byte(path, start, list.len(path), 47) {
+        Some(i) => i,
+        None() => list.len(path),
+    }
+}
+
+fn regular(state: Policy, path: Bytes) -> bool {
+    let mut parent = 0u64
+    let mut start = 0u64
+    while start < list.len(path) {
+        let end = component(path, start)
+        let key = (parent, clone(list.slice(path, start, end)))
+        let Some((id, status)) = map.get(state.paths, key) else {
+            return false
+        }
+        if end == list.len(path) {
+            return status == Explicit(File)
+        }
+        parent = id
+        start = end + 1
+    }
+    false
+}
+
+// A missing component starts a new subtree, so no later component can conflict.
+fn record(mut state: Policy, path: Bytes, kind: EntryKind, size: u64) -> Result[(), limits.Error] {
+    let mut parent = 0u64
+    let mut start = 0u64
+    while start < list.len(path) {
+        let end = component(path, start)
+        let key = (parent, clone(list.slice(path, start, end)))
+        let last = end == list.len(path)
+        let mut id = map.len(state.paths) + 1
+        if let Some((known, old)) = map.get(state.paths, key) {
+            id = known
+            if last {
+                if old != Parent || kind != Directory {
+                    return Error(Overlap)
+                }
+            } else if old != Parent && old != Explicit(Directory) {
+                return Error(UnsafePath)
+            }
+        }
+        if last {
+            map.insert(mut state.paths, take key, (id, Explicit(kind)))
+        } else if !map.contains(state.paths, key) {
+            map.insert(mut state.paths, take key, (id, Parent))
+        }
+        parent = id
+        start = end + 1
+    }
+    state.left.entries -= 1
+    state.left.total_bytes -= size
+    Ok(())
+}
+
+fn classify(kind: limits.Kind) -> EntryKind {
+    match kind {
+        Regular => File,
+        Folder => Directory,
+        SymbolicLink => Symlink,
+    }
+}
+
+pub fn inspect_tar(data: Bytes, caps: limits.Limits) -> Result[(), limits.Error] waits {
+    let mut state = policy(caps)
+    tar.read(
+        list.len(data),
+        caps,
+        0,
+        scoped fn(at: u64, n: u64) -> Result[Bytes, limits.Error] {
+            Ok(clone(list.slice(data, at, at + n)))
+        },
+        scoped fn(event: tar.Event) -> Result[(), limits.Error] {
+            if let TarEntry(m) = event {
+                let _ = entry(mut state, m.name, classify(m.kind), m.link_name, m.size, m.size)?
+            }
+            Ok(())
+        },
+    )
+}
+
+pub fn inspect_zip(data: Bytes, caps: limits.Limits) -> Result[(), limits.Error] waits {
+    let mut state = policy(caps)
+    zip.read(
+        list.len(data),
+        caps,
+        0,
+        scoped fn(at: u64, n: u64) -> Result[Bytes, limits.Error] {
+            Ok(clone(list.slice(data, at, at + n)))
+        },
+        scoped fn(event: zip.Event) -> Result[(), limits.Error] {
+            // zip.read checks the packed ratio and complete link target before ZipEntry.
+            if let ZipEntry(m) = event {
+                let path = safe_path(m.name, caps.depth)?
+                record(mut state, path, classify(m.kind), m.size)?
+            }
+            Ok(())
+        },
+    )
+}
+
+pub fn inspect_ar(data: Bytes, caps: limits.Limits) -> Result[(), limits.Error] {
+    let mut state = policy(caps)
+    let members = ar.read(data, caps)?
+    for m in members {
+        let n = list.len(m.body)
+        let _ = entry(mut state, m.name, File, b"", n, n)?
+    }
+    Ok(())
+}
