@@ -5,6 +5,11 @@ its contents. `tar.write` sorts names by unsigned byte order and requests each
 member's data by its index in the original input list. `tar.file` sets mode 0644,
 zero ownership and empty owner names. Supply the mtime explicitly. The reader
 and writer accept USTAR and PAX path, linkpath, size and nanosecond mtime.
+The reader applies PAX global headers as POSIX does, and a global record with
+an empty value deletes that keyword. GNU and V7 headers and sparse members
+are `Unsupported`. A star header, a second extended header before a member, a
+NUL in a PAX keyword and nonzero bytes after the two zero end blocks are
+`Invalid`, and a stream without those blocks is `Truncated`.
 
 `zip.read` uses a seekable source and delivers members in physical order. It
 checks the directory against the local headers and rejects intersecting
@@ -190,11 +195,36 @@ ownership. `zipfile.read` and `testzip` verified both ZIP layouts and
 methods 0, 8 and 93. The law also writes the TAR in reversed input order and
 checks that the bytes match.
 
+## Go testdata
+
+`suite/go` vendors Go's `src/archive/tar/testdata` and `src/archive/zip/testdata`
+at golang/go `ebe2feefc400f813aefdc8a036e66d2619da6649` (BSD-3-Clause,
+`suite/go/LICENSE`). `go_suite.hirsel` gives each file one row. A file Go reads
+must read the same here: the members, kinds, sizes, times, link targets and
+contents that Go's tests state. A file Go rejects must be rejected here too.
+A file Go reads but this package leaves out of scope must be refused with the
+error its row names. The tally is 103 files:
+
+- TAR (46): 8 read, one read with POSIX global headers, 2 read once the end
+  blocks are appended, 8 rejected as Go rejects them, 23 refused, 2 content
+  oracles and 2 skipped because they are bzip2-compressed and std has no bzip2
+  decoder. The 23 refusals are 19 GNU, V7, hard-link, device or sparse
+  headers, one star header, one ambiguous run of PAX headers, and 2 streams
+  truncated after their headers.
+- ZIP (33): 24 read, 2 rejected, 6 refused (bytes before the first record or
+  after the end record, inconsistent end records, and a symbolic link to
+  `../target`) and one content oracle.
+- Zip64 goldens (24 gzip-compressed sparse images with a member of 4 GiB or
+  more): the default limits refuse every one.
+
+`go_tar_truncation` ports TestReadTruncation's 40 truncated streams. Hirsel
+must fail wherever Go fails, and read the same member count wherever it reads.
+
 ## Use and verification
 
 The package identity is `hirsel.ai/archive`. It depends only on the installed
 Hirsel toolchain's `std@1`. Run its conformance law from the repository root:
 
 ```sh
-hirsel test . --locked --rerun
+hirsel test . --locked --rerun --grant Fs
 ```

@@ -178,7 +178,7 @@ fn pax_records(mut pax: Pax, data: Bytes, mut budget: limits.Budget) -> Result[(
         while eq < newline && data[eq] != 61 {
             eq += 1
         }
-        if eq == key_start || eq == newline {
+        if eq == key_start || eq == newline || list.find_byte(data, key_start, eq, 0) != None() {
             return Error(Invalid)
         }
         let key = list.slice(data, key_start, eq)
@@ -344,6 +344,10 @@ fn read_members(
             }
             let data = limits.fetch(mut budget, size, at, record_size, source)?
             if marker == 120 {
+                // One extended header per member: readers disagree on which of several wins.
+                if pending {
+                    return Error(Invalid)
+                }
                 pax_records(mut pax, data, mut budget)?
                 pending = true
             } else {

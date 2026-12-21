@@ -4,9 +4,12 @@ Archive is under the repository's MIT license. See `README.md` for the tools
 used to generate local fixtures.
 
 `docs/prior-art.md` records adaptation of Go standard library archive reader
-behavior and test vectors (`go_vectors.hirsel` and `go_conformance.hirsel`
-incorporate selected testdata fixtures from Go `src/archive/tar/testdata` and
-`src/archive/zip/testdata`). Go is BSD-3-Clause licensed:
+behavior. `suite/go` vendors Go's `src/archive/tar/testdata` and
+`src/archive/zip/testdata` at golang/go
+`ebe2feefc400f813aefdc8a036e66d2619da6649`, with Go's license in
+`suite/go/LICENSE`. `go_suite.hirsel` ports expectations from Go's tests, and
+`go_vectors.hirsel` holds in-test vectors from Go's `reader_test.go`.
+Go is BSD-3-Clause licensed:
 
 ```text
 Copyright 2009 The Go Authors.

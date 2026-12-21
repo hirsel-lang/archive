@@ -1,0 +1,794 @@
+// Go archive/tar and archive/zip testdata, read from the vendored files under suite/go
+// (golang/go ebe2feefc400f813aefdc8a036e66d2619da6649, src/archive/{tar,zip}/testdata,
+// BSD-3-Clause, suite/go/LICENSE). Every vendored file has exactly one row in `go_rows`,
+// or, for the Zip64 goldens, the one rule in `zip64_golden`:
+// - Reads: Go reads the file and so must Hirsel, with the members, kinds, sizes, times,
+//   link targets and contents Go's tests state (reader_test.go TestReader,
+//   writer_test.go TestWriter, TestFS);
+// - Posix: Go returns raw global headers; Hirsel applies them as POSIX pax requires, and the
+//   members are derived by hand from the archive's records and POSIX.1-2017 pax;
+// - Unterminated: Go reads a stream with no end-of-archive blocks; Hirsel refuses it as
+//   Truncated and must read Go's members once the two zero blocks are appended;
+// - Rejects: Go refuses the file and Hirsel must refuse it too;
+// - Refused: Go reads the file but README.md puts it out of scope, and Hirsel must refuse it
+//   with the named error; the comment on each row gives the reason;
+// - Oracle: a content file other rows compare member bodies against;
+// - Skipped: not readable here, with the reason.
+
+const GO_SUITE: String = "suite/go/"
+
+type Body = AnyBody | Crc(u32) | Text(Bytes) | SameAs(String)
+
+type Want {
+    name: Bytes,
+    kind: limits.Kind,
+    size: u64,
+    seconds: i64,
+    nanos: u32,
+    link: Bytes,
+    body: Body,
+}
+
+type Outcome =
+    Reads(List[Want])
+    | Posix(List[Want])
+    | Unterminated(List[Want])
+    | Rejects
+    | Refused(limits.Error)
+    | Oracle
+    | Skipped(String)
+
+type Row {
+    path: String,
+    outcome: Outcome,
+}
+
+type Got {
+    name: Bytes,
+    kind: limits.Kind,
+    size: u64,
+    seconds: i64,
+    nanos: u32,
+    link: Bytes,
+    body: Bytes,
+}
+
+fn row(path: String, outcome: Outcome) -> Row {
+    Row(path: clone(path), outcome: clone(outcome))
+}
+
+fn reg(name: Bytes, size: u64, seconds: i64, nanos: u32, body: Body) -> Want {
+    Want(
+        name: clone(name),
+        kind: Regular,
+        size: size,
+        seconds: seconds,
+        nanos: nanos,
+        link: b"",
+        body: clone(body),
+    )
+}
+
+fn dir(name: Bytes, seconds: i64) -> Want {
+    Want(
+        name: clone(name),
+        kind: Folder,
+        size: 0,
+        seconds: seconds,
+        nanos: 0,
+        link: b"",
+        body: Text(b""),
+    )
+}
+
+fn sym(name: Bytes, link: Bytes, seconds: i64, nanos: u32) -> Want {
+    Want(
+        name: clone(name),
+        kind: SymbolicLink,
+        size: 0,
+        seconds: seconds,
+        nanos: nanos,
+        link: clone(link),
+        body: Text(b""),
+    )
+}
+
+/// A ZIP member: Go states no time Hirsel reports, and the size is the body's length.
+fn zreg(name: Bytes, body: Bytes) -> Want {
+    let size = list.len(body)
+    Want(
+        name: clone(name),
+        kind: Regular,
+        size: size,
+        seconds: 0,
+        nanos: 0,
+        link: b"",
+        body: Text(clone(body)),
+    )
+}
+
+fn zfile(name: Bytes, size: u64, path: String) -> Want {
+    Want(
+        name: clone(name),
+        kind: Regular,
+        size: size,
+        seconds: 0,
+        nanos: 0,
+        link: b"",
+        body: SameAs(clone(path)),
+    )
+}
+
+fn zdir(name: Bytes) -> Want {
+    dir(name, 0)
+}
+
+fn repeat(part: Bytes, n: u64) -> Bytes {
+    let mut out: Bytes = list.new()
+    for _ in 0u64 .. n {
+        list.append(mut out, part)
+    }
+    out
+}
+
+fn joined(a: Bytes, b: Bytes) -> Bytes {
+    let mut out = clone(a)
+    list.append(mut out, b)
+    out
+}
+
+fn counted(n: u64) -> Bytes {
+    let mut out: Bytes = list.new()
+    for i in 1u64 .. n + 1 {
+        list.append(mut out, string.as_bytes("\(i)"))
+    }
+    out
+}
+
+fn tar_rows() -> List[Row] {
+    let ustar_long = joined(repeat(b"longname/", 15), b"file.txt")
+    let pax_long = joined(b"a/", counted(100))
+    [
+        row(
+            "tar/file-and-dir.tar",
+            Reads([reg(b"small.txt", 5, 0, 0, Text(b"Kilts")), dir(b"dir/", 0)]),
+        ),
+        // GNU headers ("ustar  \0" magic): README scope is POSIX ustar and pax.
+        row("tar/gnu-incremental.tar", Refused(Unsupported)),
+        row("tar/gnu-long-nul.tar", Refused(Unsupported)),
+        row("tar/gnu-multi-hdrs.tar", Refused(Unsupported)),
+        row("tar/gnu-nil-sparse-data.tar", Refused(Unsupported)),
+        row("tar/gnu-nil-sparse-hole.tar", Refused(Unsupported)),
+        row("tar/gnu-not-utf8.tar", Refused(Unsupported)),
+        row("tar/gnu-sparse-big.tar.base64", Refused(Unsupported)),
+        row(
+            "tar/gnu-sparse-many-zeros.tar.bz2",
+            Skipped("bzip2-compressed; std has no bzip2 decoder"),
+        ),
+        row("tar/gnu.tar", Refused(Unsupported)),
+        row("tar/gnu-utf8.tar", Refused(Unsupported)),
+        // Hard-link member: README scope is regular files, folders and symbolic links.
+        row("tar/hardlink.tar", Refused(Unsupported)),
+        // FIFO, device and hard-link members, as hardlink.tar.
+        row("tar/hdr-only.tar", Refused(Unsupported)),
+        // GNU magic, written by Go 1.7.
+        row("tar/invalid-go17.tar", Refused(Unsupported)),
+        row("tar/issue10968.tar", Rejects),
+        row("tar/issue11169.tar", Rejects),
+        row("tar/issue12435.tar", Rejects),
+        row("tar/neg-size.tar.base64", Rejects),
+        // GNU magic.
+        row("tar/nil-uid.tar", Refused(Unsupported)),
+        row("tar/pax-bad-hdr-file.tar", Rejects),
+        row("tar/pax-bad-hdr-large.tar.bz2", Skipped("bzip2-compressed; std has no bzip2 decoder")),
+        row("tar/pax-bad-mtime-file.tar", Rejects),
+        // Records: g {mtime=1500000000.0, path=global1}, file1, x {path=file2}, file2,
+        // g {path=} (deletes the global path), file3, x {mtime=1400000000}, file4.
+        row(
+            "tar/pax-global-records.tar",
+            Posix([
+                reg(b"global1", 0, 1500000000, 0, Text(b"")),
+                reg(b"file2", 0, 1500000000, 0, Text(b"")),
+                reg(b"file3", 0, 1500000000, 0, Text(b"")),
+                reg(b"file4", 0, 1400000000, 0, Text(b"")),
+            ]),
+        ),
+        // Four consecutive pax extended headers before one member: POSIX gives one per member,
+        // Go keeps the last and CPython the first, so the member's name is ambiguous.
+        row("tar/pax-multi-hdrs.tar", Refused(Invalid)),
+        // GNU.sparse pax records: README scope excludes sparse members.
+        row("tar/pax-nil-sparse-data.tar", Refused(Unsupported)),
+        row("tar/pax-nil-sparse-hole.tar", Refused(Unsupported)),
+        row("tar/pax-nul-path.tar", Rejects),
+        row("tar/pax-nul-xattrs.tar", Rejects),
+        // A pax header with no member and no end-of-archive blocks (Go: a "valid" empty archive).
+        row("tar/pax-path-hdr.tar", Refused(Truncated)),
+        row(
+            "tar/pax-pos-size-file.tar",
+            Unterminated([reg(b"foo", 999, 1442282516, 0, Crc(0x5fd7e86a))]),
+        ),
+        row("tar/pax-records.tar", Reads([reg(b"file", 0, 0, 0, Text(b""))])),
+        // GNU.sparse pax records.
+        row("tar/pax-sparse-big.tar.base64", Refused(Unsupported)),
+        row(
+            "tar/pax.tar",
+            Reads([
+                reg(take pax_long, 7, 1350244992, 23960108, AnyBody),
+                sym(b"a/b", counted(100), 1350266320, 910238425),
+            ]),
+        ),
+        row("tar/small2.txt", Oracle),
+        row("tar/small.txt", Oracle),
+        // Opens with a GNU sparse member.
+        row("tar/sparse-formats.tar", Refused(Unsupported)),
+        // star keeps atime and ctime inside the 155-byte POSIX prefix field after its NUL.
+        row("tar/star.tar", Refused(Invalid)),
+        row("tar/trailing-slash.tar", Reads([dir(repeat(b"123456789/", 30), 0)])),
+        row("tar/ustar-file-devs.tar", Reads([reg(b"file", 0, 0, 0, Text(b""))])),
+        row("tar/ustar-file-reg.tar", Unterminated([reg(b"foo", 684, 1442282516, 0, AnyBody)])),
+        row("tar/ustar.tar", Reads([reg(take ustar_long, 6, 1360135598, 0, Text(b"hello\n"))])),
+        // Pre-POSIX V7 header without the ustar magic.
+        row("tar/v7.tar", Refused(Unsupported)),
+        // Only the pax headers of a 16 GiB member are kept.
+        row("tar/writer-big-long.tar.base64", Refused(Truncated)),
+        // GNU magic.
+        row("tar/writer-big.tar", Refused(Unsupported)),
+        row(
+            "tar/writer.tar",
+            Reads([
+                reg(b"small.txt", 5, 1246508266, 0, SameAs("tar/small.txt")),
+                reg(b"small2.txt", 11, 1245217492, 0, SameAs("tar/small2.txt")),
+                sym(b"link.txt", b"small.txt", 1314603082, 0),
+            ]),
+        ),
+        row(
+            "tar/xattrs.tar",
+            Reads([
+                reg(b"small.txt", 5, 1386065770, 448252320, AnyBody),
+                reg(b"small2.txt", 11, 1386065770, 449252304, AnyBody),
+            ]),
+        ),
+    ]
+}
+
+fn zip_rows() -> List[Row] {
+    let world = b"\xe4\xb8\x96\xe7\x95\x8c"
+    let text = b"This is a test text file.\n"
+    let foo_bar: List[Want] = [zreg(b"foo.txt", b"foo\n"), zreg(b"bar.txt", b"bar\n")]
+    let crlf: List[
+        Want,
+    ] = [
+        zreg(b"hello", b"world \r\n"),
+        zreg(b"dir/bar", b"foo \r\n"),
+        zdir(b"dir/empty/"),
+        zreg(b"readonly", b"important \r\n"),
+    ]
+    [
+        row("zip/comment-truncated.zip", Rejects),
+        row("zip/crc32-not-streamed.zip", Reads(clone(foo_bar))),
+        row("zip/dd.zip", Reads([zreg(b"filename", b"This is a test textfile.\n")])),
+        row(
+            "zip/dupdir.zip",
+            Reads([zdir(b"a/"), zreg(b"a/b", b""), zdir(b"a/b/"), zreg(b"a/b/c", b"")]),
+        ),
+        row("zip/go-no-datadesc-sig.zip.base64", Reads(clone(foo_bar))),
+        row("zip/go-with-datadesc-sig.zip", Reads(take foo_bar)),
+        row("zip/gophercolor16x16.png", Oracle),
+        row("zip/readme.notzip", Rejects),
+        // The end record's comment length stops one byte short of the end of input.
+        row("zip/readme.zip", Refused(Invalid)),
+        row("zip/subdir.zip", Reads([zdir(b"a/"), zdir(b"a/b/"), zreg(b"a/b/c", b"")])),
+        // Its one member is a symbolic link to "../target", outside the archive root.
+        row("zip/symlink.zip", Refused(UnsafeLink)),
+        // Bytes before the first local header: README refuses polyglot input.
+        row("zip/test-badbase.zip", Refused(Invalid)),
+        // The end record's directory size disagrees with the directory.
+        row("zip/test-baddirsz.zip", Refused(Invalid)),
+        // Bytes before the first local header.
+        row("zip/test-prefix.zip", Refused(Invalid)),
+        // Bytes after the end record.
+        row("zip/test-trailing-junk.zip", Refused(Invalid)),
+        row(
+            "zip/test.zip",
+            Reads([
+                zreg(b"test.txt", clone(text)),
+                zfile(b"gophercolor16x16.png", 785, "zip/gophercolor16x16.png"),
+            ]),
+        ),
+        row("zip/time-22738.zip", Reads([zreg(b"file", b"")])),
+        row("zip/time-7zip.zip", Reads([zreg(b"test.txt", b"")])),
+        row("zip/time-go.zip", Reads([zreg(b"test.txt", b"")])),
+        row("zip/time-infozip.zip", Reads([zreg(b"test.txt", b"")])),
+        row("zip/time-osx.zip", Reads([zreg(b"test.txt", b"")])),
+        row("zip/time-win7.zip", Reads([zreg(b"test.txt", b"")])),
+        row("zip/time-winrar.zip", Reads([zreg(b"test.txt", b"")])),
+        row("zip/time-winzip.zip", Reads([zreg(b"test.txt", b"")])),
+        row("zip/unix.zip", Reads(clone(crlf))),
+        row("zip/utf8-7zip.zip", Reads([zreg(clone(world), b"")])),
+        row("zip/utf8-infozip.zip", Reads([zreg(clone(world), b"")])),
+        row("zip/utf8-osx.zip", Reads([zreg(clone(world), b"")])),
+        row("zip/utf8-winrar.zip", Reads([zreg(clone(world), b"")])),
+        row("zip/utf8-winzip.zip", Reads([zreg(take world, b"")])),
+        row("zip/winxp.zip", Reads(take crlf)),
+        row("zip/zip64-2.zip", Reads([zreg(b"README", b"This small file is in ZIP64 format.\n")])),
+        row("zip/zip64.zip", Reads([zreg(b"README", b"This small file is in ZIP64 format.\n")])),
+    ]
+}
+
+fn go_rows() -> List[Row] {
+    let mut rows = tar_rows()
+    for r in zip_rows() {
+        list.push(mut rows, clone(r))
+    }
+    rows
+}
+
+fn le(data: Bytes, at: u64, width: u64) -> u64 {
+    let mut v = 0u64
+    for i in 0u64 .. width {
+        v = v | (int.widen(data[at + i]) << (8 * i))
+    }
+    v
+}
+
+/// Bytes [at, at + n) of a sparse image: its spans, and zeros between them.
+fn sparse_range(image: Bytes, at: u64, n: u64) -> Bytes {
+    let mut out: Bytes = list.new()
+    list.fill(mut out, n, 0u8)
+    let spans = le(image, 8, 4)
+    let mut pos = 12u64
+    for _ in 0u64 .. spans {
+        let offset = le(image, pos, 8)
+        let len = le(image, pos + 8, 4)
+        let data = pos + 12
+        let lo = order.max(offset, at)
+        let hi = order.min(offset + len, at + n)
+        for x in lo .. hi {
+            let _ = list.set(mut out, x - at, image[data + x - offset])
+        }
+        pos = data + len
+    }
+    out
+}
+
+/// The Zip64 goldens under zip/zip64 are gzip-compressed sparse images ("uint64 size,
+/// uint32 spans, then per span uint64 offset, uint32 length and its bytes", little-endian,
+/// zip64_sparse_test.go) of archives holding a member of 4 GiB or more, from Go, Info-ZIP and
+/// libarchive. The default caps (README.md) refuse every one: an image past the 64 MiB input
+/// cap as InputLimit before the reader asks for a byte, and a smaller one, whose member is
+/// 5 GiB of deflated zeros, as an entry, total or ratio limit.
+fn zip64_golden(d: Dir, path: String) -> Result[(), String] waits {
+    let raw = file(d, path)?
+    let mut image: Bytes = list.new()
+    if let Error(_) = std.flate.decode(mut image, Gzip, raw, 67108864) {
+        return Error("\(path): not gzip")
+    }
+    if list.len(image) < 12 {
+        return Error("\(path): short sparse image")
+    }
+    let size = le(image, 0, 8)
+    let caps = limits.defaults()
+    let over = size > caps.input_bytes
+    let got = zip.read(
+        size,
+        caps,
+        0,
+        scoped fn(at: u64, n: u64) -> Result[Bytes, limits.Error] {
+            if over {
+                fail("the reader asked for bytes of an input past its cap")
+            }
+            Ok(sparse_range(image, at, n))
+        },
+        scoped fn(_event: zip.Event) -> Result[(), limits.Error] {
+            Ok(())
+        },
+    )
+    let refused = match got {
+        Error(InputLimit) => over,
+        Error(EntryLimit) => !over,
+        Error(TotalLimit) => !over,
+        Error(RatioLimit) => !over,
+        _ => false,
+    }
+    if !refused {
+        return Error("\(path): not refused by the default caps")
+    }
+    Ok(())
+}
+
+fn file(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut data: Bytes = list.new()
+    if let Error(_) = std.file.read(d, mut data, "\(GO_SUITE)\(path)") {
+        return Error("\(path): unreadable")
+    }
+    Ok(data)
+}
+
+/// The file's bytes; Go's `.base64` files are wrapped RFC 4648 text of the archive.
+fn input(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let data = file(d, path)?
+    if !std.string.ends_with(path, ".base64") {
+        return Ok(data)
+    }
+    let mut text: Bytes = list.new()
+    for b in data {
+        if b != 10 && b != 13 {
+            list.push(mut text, b)
+        }
+    }
+    let mut out: Bytes = list.new()
+    if !std.base64.decode(mut out, text) {
+        return Error("\(path): bad base64")
+    }
+    Ok(out)
+}
+
+/// Members as read, then each body cut from the concatenated data at its member's start.
+fn bodies(heads: List[Got], starts: List[u64], all: Bytes) -> List[Got] {
+    let mut rows: List[Got] = list.new()
+    let n = list.len(heads)
+    for i in 0u64 .. n {
+        let stop = if i + 1 < n {
+            starts[i + 1]
+        } else {
+            list.len(all)
+        }
+        let mut g = clone(heads[i])
+        g.body = clone(list.slice(all, starts[i], stop))
+        list.push(mut rows, take g)
+    }
+    rows
+}
+
+fn gather_tar(data: Bytes) -> Result[List[Got], limits.Error] waits {
+    let mut heads: List[Got] = list.new()
+    let mut starts: List[u64] = list.new()
+    let mut all: Bytes = list.new()
+    tar.read(
+        list.len(data),
+        limits.defaults(),
+        0,
+        scoped fn(at: u64, n: u64) -> Result[Bytes, limits.Error] {
+            range(data, at, n)
+        },
+        scoped fn(event: tar.Event) -> Result[(), limits.Error] {
+            match event {
+                TarEntry(m) => {
+                    list.push(mut starts, list.len(all))
+                    list.push(
+                        mut heads,
+                        Got(
+                            name: clone(m.name),
+                            kind: m.kind,
+                            size: m.size,
+                            seconds: m.mtime.seconds,
+                            nanos: m.mtime.nanos,
+                            link: clone(m.link_name),
+                            body: list.new(),
+                        ),
+                    )
+                },
+                TarData(chunk) => list.append(mut all, chunk),
+            }
+            Ok(())
+        },
+    )?
+    Ok(bodies(heads, starts, all))
+}
+
+fn gather_zip(data: Bytes) -> Result[List[Got], limits.Error] waits {
+    let mut heads: List[Got] = list.new()
+    let mut starts: List[u64] = list.new()
+    let mut all: Bytes = list.new()
+    zip.read(
+        list.len(data),
+        limits.defaults(),
+        0,
+        scoped fn(at: u64, n: u64) -> Result[Bytes, limits.Error] {
+            range(data, at, n)
+        },
+        scoped fn(event: zip.Event) -> Result[(), limits.Error] {
+            match event {
+                ZipEntry(m) => {
+                    list.push(mut starts, list.len(all))
+                    list.push(
+                        mut heads,
+                        Got(
+                            name: clone(m.name),
+                            kind: m.kind,
+                            size: m.size,
+                            seconds: 0,
+                            nanos: 0,
+                            link: b"",
+                            body: list.new(),
+                        ),
+                    )
+                },
+                ZipData(chunk) => list.append(mut all, chunk),
+            }
+            Ok(())
+        },
+    )?
+    Ok(bodies(heads, starts, all))
+}
+
+fn gather(path: String, data: Bytes) -> Result[List[Got], limits.Error] waits {
+    if std.string.starts_with(path, "tar/") {
+        gather_tar(data)
+    } else {
+        gather_zip(data)
+    }
+}
+
+/// The member count a read ends with, or its error.
+fn ended(r: Result[List[Got], limits.Error]) -> Result[u64, limits.Error] {
+    match r {
+        Ok(rows) => Ok(list.len(rows)),
+        Error(e) => Error(e),
+    }
+}
+
+fn body_ok(d: Dir, want: Body, got: Bytes) -> Result[bool, String] waits {
+    match want {
+        AnyBody => Ok(true),
+        Crc(v) => Ok(std.crc32.hash(got) == v),
+        Text(t) => Ok(t == got),
+        SameAs(p) => Ok(file(d, p)? == got),
+    }
+}
+
+fn same(d: Dir, path: String, wants: List[Want], gots: List[Got]) -> Result[(), String] waits {
+    if list.len(wants) != list.len(gots) {
+        return Error("\(path): \(list.len(gots)) members, want \(list.len(wants))")
+    }
+    for i in 0u64 .. list.len(wants) {
+        let w = wants[i]
+        let g = gots[i]
+        // A symbolic link's ZIP body is its target, as the reader reports it.
+        let link = if w.kind == SymbolicLink && list.len(g.link) == 0 {
+            clone(g.body)
+        } else {
+            clone(g.link)
+        }
+        let ok = w.name == g.name
+            && w.kind == g.kind
+            && w.size == g.size
+            && w.seconds == g.seconds
+            && w.nanos == g.nanos
+            && w.link == link
+            && list.len(g.body) == g.size
+            && body_ok(d, w.body, g.body)?
+        if !ok {
+            return Error("\(path): member \(i) differs from Go's")
+        }
+    }
+    Ok(())
+}
+
+fn terminated(data: Bytes) -> Bytes {
+    let mut out = clone(data)
+    let mut zeros: Bytes = list.new()
+    list.fill(mut zeros, 1024, 0u8)
+    list.append(mut out, take zeros)
+    out
+}
+
+fn check_row(d: Dir, r: Row) -> Result[(), String] waits {
+    let path = clone(r.path)
+    match r.outcome {
+        Reads(wants) => match gather(path, input(d, path)?) {
+            Ok(gots) => same(d, path, wants, gots),
+            Error(_) => Error("\(path): refused, Go reads it"),
+        },
+        Posix(wants) => match gather(path, input(d, path)?) {
+            Ok(gots) => same(d, path, wants, gots),
+            Error(_) => Error("\(path): refused, POSIX reads it"),
+        },
+        Unterminated(wants) => {
+            let data = input(d, path)?
+            if ended(gather(path, data)) != Error(Truncated) {
+                return Error("\(path): an unterminated archive must be Truncated")
+            }
+            match gather(path, terminated(data)) {
+                Ok(gots) => same(d, path, wants, gots),
+                Error(_) => Error("\(path): refused once terminated"),
+            }
+        },
+        Rejects => match gather(path, input(d, path)?) {
+            Ok(_) => Error("\(path): read, Go rejects it"),
+            Error(_) => Ok(()),
+        },
+        Refused(e) => {
+            if ended(gather(path, input(d, path)?)) != Error(e) {
+                return Error("\(path): not refused with the README's error")
+            }
+            Ok(())
+        },
+        Oracle => {
+            let _ = file(d, path)?
+            Ok(())
+        },
+        Skipped(_) => {
+            let _ = file(d, path)?
+            Ok(())
+        },
+    }
+}
+
+/// Go archive/tar and archive/zip testdata: every vendored file, by its row.
+@test
+fn go_archive_testdata(d: Dir) -> Result[(), String] waits {
+    covered(d)?
+    for r in go_rows() {
+        check_row(d, r)?
+    }
+    Ok(())
+}
+
+/// Every vendored file has its row, and every Zip64 golden is refused.
+fn covered(d: Dir) -> Result[(), String] waits {
+    let rows = go_rows()
+    let mut paths: List[String] = list.new()
+    for r in rows {
+        list.push(mut paths, clone(r.path))
+    }
+    let mut w = std.dir.walk(d, Some("suite/go"))
+    loop {
+        let entry = match std.dir.next(mut w) {
+            Ok(Some(e)) => e,
+            Ok(None) => break,
+            Error(_) => return Error("suite/go: unlistable"),
+        }
+        let is_file = match entry.kind {
+            File => true,
+            _ => false,
+        }
+        if !is_file || entry.name == "suite/go/LICENSE" {
+            continue
+        }
+        let Some(key) = std.string.strip_prefix(entry.name, GO_SUITE) else {
+            return Error("\(entry.name): outside suite/go")
+        }
+        let key = string.from(key)
+        if std.string.starts_with(key, "zip/zip64/") && std.string.ends_with(key, ".zsparse") {
+            zip64_golden(d, key)?
+            continue
+        }
+        let mut found = false
+        for p in paths {
+            if p == key {
+                found = true
+            }
+        }
+        if !found {
+            return Error("\(key): vendored without a row")
+        }
+    }
+    Ok(())
+}
+
+type Src: key = Gnu | Reg | PaxHdr | Sparse | Trash
+
+type Piece {
+    src: Src,
+    len: u64,
+}
+
+/// How Go's reader ends: io.EOF after n headers, io.ErrUnexpectedEOF, or ErrHeader.
+type GoEnd: key = Eof(u64) | UnexpectedEof | HeaderError
+
+type Cut {
+    pieces: List[Piece],
+    go: GoEnd,
+    want: Result[u64, limits.Error],
+}
+
+const ALL: u64 = 0xffffffffffffffff
+
+fn p(src: Src, len: u64) -> Piece {
+    Piece(src: src, len: len)
+}
+
+fn cut(pieces: List[Piece], go: GoEnd, want: Result[u64, limits.Error]) -> Cut {
+    Cut(pieces: clone(pieces), go: go, want: want)
+}
+
+/// TestReadTruncation's inputs with Go's outcome, then Hirsel's, derived from
+/// README.md: a stream ends with exactly two zero blocks followed by nothing but zeros;
+/// a short stream is Truncated; a GNU header is Unsupported; a block of text where a header
+/// belongs has a non-octal checksum and is Invalid; a pax header must precede a member.
+fn cuts() -> List[Cut] {
+    [
+        cut([], Eof(0), Error(Truncated)),
+        cut([p(Gnu, 511)], UnexpectedEof, Error(Truncated)),
+        cut([p(Gnu, 512)], UnexpectedEof, Error(Unsupported)),
+        cut([p(Gnu, 1024)], Eof(1), Error(Unsupported)),
+        cut([p(Gnu, 1536)], UnexpectedEof, Error(Unsupported)),
+        cut([p(Gnu, 2048)], Eof(2), Error(Unsupported)),
+        cut([p(Gnu, ALL)], Eof(2), Error(Unsupported)),
+        cut([p(Gnu, 2048), p(Reg, 1536)], Eof(3), Error(Unsupported)),
+        cut([p(Reg, 511)], UnexpectedEof, Error(Truncated)),
+        cut([p(Reg, 512)], UnexpectedEof, Error(Truncated)),
+        cut([p(Reg, 1195)], UnexpectedEof, Error(Truncated)),
+        cut([p(Reg, 1196)], Eof(1), Error(Truncated)),
+        cut([p(Reg, 1200)], Eof(1), Error(Truncated)),
+        cut([p(Reg, 1535)], Eof(1), Error(Truncated)),
+        cut([p(Reg, 1536)], Eof(1), Error(Truncated)),
+        cut([p(Reg, 1536), p(Trash, 1)], UnexpectedEof, Error(Truncated)),
+        cut([p(Reg, 1536), p(Trash, 511)], UnexpectedEof, Error(Truncated)),
+        cut([p(Reg, 1536), p(Trash, 512)], HeaderError, Error(Invalid)),
+        cut([p(Reg, 2048)], Eof(1), Error(Truncated)),
+        cut([p(Reg, 2048), p(Trash, 1)], UnexpectedEof, Error(Truncated)),
+        cut([p(Reg, 2048), p(Trash, 511)], UnexpectedEof, Error(Truncated)),
+        cut([p(Reg, 2048), p(Trash, 512)], HeaderError, Error(Invalid)),
+        cut([p(Reg, 2560)], Eof(1), Ok(1)),
+        cut([p(Reg, 2560), p(Trash, 1)], Eof(1), Error(Invalid)),
+        cut([p(Reg, 2560), p(Trash, 511)], Eof(1), Error(Invalid)),
+        cut([p(Reg, 2560), p(Trash, 512)], Eof(1), Error(Invalid)),
+        cut([p(Reg, 3072)], Eof(1), Ok(1)),
+        cut([p(PaxHdr, ALL)], Eof(0), Error(Truncated)),
+        cut([p(PaxHdr, ALL), p(Trash, 1)], UnexpectedEof, Error(Truncated)),
+        cut([p(PaxHdr, ALL), p(Trash, 511)], UnexpectedEof, Error(Truncated)),
+        cut([p(Sparse, 511)], UnexpectedEof, Error(Truncated)),
+        cut([p(Sparse, 512)], UnexpectedEof, Error(Unsupported)),
+        cut([p(Sparse, 3584)], Eof(1), Error(Unsupported)),
+        cut([p(Sparse, 9200)], Eof(1), Error(Unsupported)),
+        cut([p(Sparse, 9216)], Eof(1), Error(Unsupported)),
+        cut([p(Sparse, 9728)], UnexpectedEof, Error(Unsupported)),
+        cut([p(Sparse, 10240)], Eof(2), Error(Unsupported)),
+        cut([p(Sparse, 11264)], UnexpectedEof, Error(Unsupported)),
+        cut([p(Sparse, ALL)], Eof(5), Error(Unsupported)),
+        cut([p(Sparse, ALL), p(Trash, 512)], Eof(5), Error(Unsupported)),
+    ]
+}
+
+fn src_bytes(d: Dir, src: Src) -> Result[Bytes, String] waits {
+    match src {
+        Gnu => file(d, "tar/gnu.tar"),
+        Reg => {
+            let mut data = file(d, "tar/ustar-file-reg.tar")?
+            let mut zeros: Bytes = list.new()
+            list.fill(mut zeros, 10 * 512, 0u8)
+            list.append(mut data, take zeros)
+            Ok(data)
+        },
+        PaxHdr => file(d, "tar/pax-path-hdr.tar"),
+        Sparse => file(d, "tar/sparse-formats.tar"),
+        Trash => Ok(repeat(b"garbage ", 64)),
+    }
+}
+
+/// Go archive/tar TestReadTruncation: each truncated stream ends as README.md says.
+@test
+fn go_tar_truncation(d: Dir) -> Result[(), String] waits {
+    let mut i = 0u64
+    for c in cuts() {
+        let mut data: Bytes = list.new()
+        for piece in c.pieces {
+            let whole = src_bytes(d, piece.src)?
+            let n = order.min(piece.len, list.len(whole))
+            list.append(mut data, list.slice(whole, 0, n))
+        }
+        // Hirsel reads only what Go reads, and fails wherever Go fails.
+        let consistent = match c.want {
+            Ok(n) => c.go == Eof(n),
+            Error(e) => match c.go {
+                HeaderError => e == Invalid || e == Checksum,
+                _ => true,
+            },
+        }
+        if !consistent {
+            return Error("truncation case \(i): Hirsel's outcome contradicts Go's")
+        }
+        if ended(gather_tar(data)) != c.want {
+            return Error("truncation case \(i): wrong outcome")
+        }
+        i += 1
+    }
+    // README.md: a pax header must precede a member, so one followed by the end-of-archive
+    // blocks is Invalid rather than an empty archive.
+    if ended(gather_tar(terminated(file(d, "tar/pax-path-hdr.tar")?))) != Error(Invalid) {
+        return Error("a dangling pax header before the end blocks must be Invalid")
+    }
+    Ok(())
+}
