@@ -23,7 +23,9 @@ fn put_octal(mut block: Bytes, at: u64, width: u64, value: u64) {
     let stop = at + width - 1
     let first = stop - (64 - start)
     list.fill_slice(mut block, at, first - at, b'0')
-    list.copy_from_slice(mut block, first, bytebuf.view_inline(digits, start, 64))
+    for i in start .. 64 {
+        block[first + i - start] = digits[i]
+    }
 }
 
 fn make_header(
