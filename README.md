@@ -226,5 +226,5 @@ The package identity is `hirsel.ai/archive`. It depends only on the installed
 Hirsel toolchain's `std@1`. Run its conformance law from the repository root:
 
 ```sh
-hirsel test . --locked --rerun --grant Fs
+hirsel test . --all --locked --rerun --grant Fs --fixture suite=suite
 ```

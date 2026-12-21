@@ -15,7 +15,7 @@
 // - Oracle: a content file other rows compare member bodies against;
 // - Skipped: not readable here, with the reason.
 
-const GO_SUITE: String = "suite/go/"
+const GO_SUITE: String = "go/"
 
 type Body = AnyBody | Crc(u32) | Text(Bytes) | SameAs(String)
 
@@ -617,10 +617,10 @@ fn check_row(d: Dir, r: Row) -> Result[(), String] waits {
 
 /// Go archive/tar and archive/zip testdata: every vendored file, by its row.
 @test
-fn go_archive_testdata(d: Dir) -> Result[(), String] waits {
-    covered(d)?
+fn go_archive_testdata(suite: Dir) -> Result[(), String] waits {
+    covered(suite)?
     for r in go_rows() {
-        check_row(d, r)?
+        check_row(suite, r)?
     }
     Ok(())
 }
@@ -632,7 +632,7 @@ fn covered(d: Dir) -> Result[(), String] waits {
     for r in rows {
         list.push(mut paths, clone(r.path))
     }
-    let mut w = std.dir.walk(d, Some("suite/go"))
+    let mut w = std.dir.walk(d, Some("go"))
     loop {
         let entry = match std.dir.next(mut w) {
             Ok(Some(e)) => e,
@@ -643,7 +643,7 @@ fn covered(d: Dir) -> Result[(), String] waits {
             File => true,
             _ => false,
         }
-        if !is_file || entry.name == "suite/go/LICENSE" {
+        if !is_file || entry.name == "go/LICENSE" {
             continue
         }
         let Some(key) = std.string.strip_prefix(entry.name, GO_SUITE) else {
@@ -760,12 +760,12 @@ fn src_bytes(d: Dir, src: Src) -> Result[Bytes, String] waits {
 
 /// Go archive/tar TestReadTruncation: each truncated stream ends as README.md says.
 @test
-fn go_tar_truncation(d: Dir) -> Result[(), String] waits {
+fn go_tar_truncation(suite: Dir) -> Result[(), String] waits {
     let mut i = 0u64
     for c in cuts() {
         let mut data: Bytes = list.new()
         for piece in c.pieces {
-            let whole = src_bytes(d, piece.src)?
+            let whole = src_bytes(suite, piece.src)?
             let n = order.min(piece.len, list.len(whole))
             list.append(mut data, list.slice(whole, 0, n))
         }
@@ -787,7 +787,7 @@ fn go_tar_truncation(d: Dir) -> Result[(), String] waits {
     }
     // README.md: a pax header must precede a member, so one followed by the end-of-archive
     // blocks is Invalid rather than an empty archive.
-    if ended(gather_tar(terminated(file(d, "tar/pax-path-hdr.tar")?))) != Error(Invalid) {
+    if ended(gather_tar(terminated(file(suite, "tar/pax-path-hdr.tar")?))) != Error(Invalid) {
         return Error("a dangling pax header before the end blocks must be Invalid")
     }
     Ok(())
