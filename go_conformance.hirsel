@@ -84,6 +84,23 @@ fn go_zip_adversarial() -> Result[(), ()] waits {
         zip_result(go_zip_base_offset_overflow(), caps, 0) != Ok(()),
         "TestBaseOffsetPlusOverflow must be refused",
     )
+    // Go opens the archives of TestIssue10957, 11146 and 12449 and fails later, if at all. Here
+    // the directory refuses them: nonzero disk numbers are a multi-disk ZIP, including those in
+    // bytes before the end record that spell a ZIP64 locator, and entry counts must agree.
+    for (
+        data,
+        want,
+        name,
+    ) in [
+        (go_zip_issue_10956(), limits.Unsupported, "TestIssue10956"),
+        (go_zip_issue_10957(), limits.Unsupported, "TestIssue10957"),
+        (go_zip_issue_11146(), limits.Invalid, "TestIssue11146"),
+        (go_zip_issue_12449(), limits.Unsupported, "TestIssue12449"),
+        (go_zip_cve_2021_39293(), limits.Invalid, "CVE-2021-39293"),
+        (go_zip_cve_2021_41772(), limits.UnsafePath, "CVE-2021-41772"),
+    ] {
+        check(zip_result(data, caps, 0) == Error(want), name)
+    }
     check(
         zip_result(go_zip_overlap_bomb(), caps, 0) == Error(Overlap),
         "overlapping local headers must refuse Overlap",
@@ -92,5 +109,229 @@ fn go_zip_adversarial() -> Result[(), ()] waits {
         zip_result(go_zip_ratio_bomb(), caps, 0) == Error(RatioLimit),
         "high-ratio deflate bomb must refuse RatioLimit",
     )
+    Ok(())
+}
+
+fn raw_header(name: Bytes, marker: u8, size: u64) -> Bytes {
+    let mut block: Bytes = list.new()
+    list.fill(mut block, 512, 0u8)
+    for i in 0u64 .. list.len(name) {
+        block[i] = name[i]
+    }
+    put_octal(mut block, 124, size)
+    block[156] = marker
+    let magic = b"ustar\x0000"
+    for i in 0u64 .. 8 {
+        block[257 + i] = magic[i]
+    }
+    put_octal(mut block, 148, list.sum_bytes(block) + 8 * 32)
+    block[155] = 32
+    take block
+}
+
+fn put_octal(mut block: Bytes, at: u64, value: u64) {
+    let mut left = value
+    for i in 0u64 .. 7 {
+        block[at + 6 - i] = 48 + int.narrow(left % 8)
+        left /= 8
+    }
+}
+
+fn pax_tar(records: Bytes) -> Bytes {
+    let mut data = raw_header(b"pax", 120, list.len(records))
+    list.append(mut data, records)
+    list.append(mut data, repeat(b"\x00", (512 - list.len(records) % 512) % 512))
+    list.append(mut data, raw_header(b"f", 48, 0))
+    list.append(mut data, repeat(b"\x00", 1024))
+    take data
+}
+
+fn pax_record(key: Bytes, value: Bytes) -> Bytes {
+    let base = list.len(key) + list.len(value) + 3
+    let mut size = base + 1
+    while base + string.byte_len("\(size)") != size {
+        size += 1
+    }
+    let mut data: Bytes = clone(string.as_bytes("\(size) "))
+    list.append(mut data, key)
+    list.push(mut data, 61)
+    list.append(mut data, value)
+    list.push(mut data, 10)
+    take data
+}
+
+/// Go archive/tar TestParsePAXRecord. A path record follows each row, so an accepted row also
+/// has to leave the reader at the next record. Go's rows with trailing text test its residual
+/// string: here that text is itself a malformed record.
+@test
+fn go_pax_records() -> Result[(), String] waits {
+    let accepted: List[
+        Bytes,
+    ] = [
+        b"6 k=v\n",
+        b"9 foo=ba\n",
+        b"11 foo=bar\n",
+        b"18 foo=b=\nar=\n==\x00\n",
+        b"27 foo=hello9 foo=ba\nworld\n",
+        b"27 \xe2\x98\xba\xe2\x98\xbb\xe2\x98\xb9=\xe6\x97\xa5a\xe6\x9c\xacb\xe8\xaa\x9e\xc3\xa7\n",
+    ]
+    let refused: List[
+        Bytes,
+    ] = [
+        b"6 k=v\n\n",
+        b"11 foo=bar\n\x00",
+        b"17 \x00hello=\x00world\n",
+        b"1 k=1\n",
+        b"6 k~1\n",
+        b"6_k=1\n",
+        b"6 k=1 ",
+        b"632 k=1\n",
+        b"16 longkeyname=hahaha\n",
+        b"3 somelongkey=\n",
+        b"50 tooshort=\n",
+        b"0000000000000000000000000000000030 mtime=1432668921.098285006\n30 ctime=2147483649.15163319",
+        b"06 k=v\n",
+        b"00006 k=v\n",
+        b"000006 k=v\n",
+        b"000000 k=v\n",
+        b"0 k=v\n",
+        b"+0000005 x=\n",
+    ]
+    for i in 0u64 .. list.len(accepted) {
+        let got = result.unwrap(gather_tar(pax_tar(joined(accepted[i], b"10 path=g\n"))))
+        if list.len(got) != 1 || got[0].name != b"g" {
+            return Error("accepted record \(i) hid the path after it")
+        }
+    }
+    for i in 0u64 .. list.len(refused) {
+        if ended(gather_tar(pax_tar(joined(refused[i], b"10 path=g\n")))) != Error(Invalid) {
+            return Error("refused record \(i) must be Invalid")
+        }
+    }
+    for (part, n) in [(b"CD", 50u64), (b"AB", 100u64)] {
+        let name = repeat(part, n)
+        let got = result.unwrap(gather_tar(pax_tar(pax_record(b"path", name))))
+        if got[0].name != name {
+            return Error("long path of \(n) pairs")
+        }
+    }
+    // Sizes above any archive: the largest u64 is a short stream, and the next one overflows.
+    for (
+        value,
+        want,
+    ) in [
+        ("18446744073709551615", limits.Truncated),
+        ("18446744073709551104", limits.Truncated),
+        ("18446744073709551616", limits.Invalid),
+        ("-1", limits.Invalid),
+    ] {
+        if ended(gather_tar(pax_tar(pax_record(b"size", string.as_bytes(value))))) != Error(want) {
+            return Error("size \(value) has the wrong error")
+        }
+    }
+    Ok(())
+}
+
+/// Go archive/tar TestParsePAXTime. Expected times have floor seconds and nonnegative
+/// nanoseconds. Go drops digits past the ninth and accepts "1.": this reader refuses both.
+@test
+fn go_pax_times() -> Result[(), String] waits {
+    let times: List[
+        (String, i64, u32),
+    ] = [
+        ("1350244992.023960108", 1350244992, 23960108),
+        ("1350244992.02396010", 1350244992, 23960100),
+        ("1350244992.3", 1350244992, 300000000),
+        ("1350244992", 1350244992, 0),
+        ("-1.000000001", -2, 999999999),
+        ("-1.000001", -2, 999999000),
+        ("-1.001000", -2, 999000000),
+        ("-1", -1, 0),
+        ("-1.999000", -2, 1000000),
+        ("-1.999999", -2, 1000),
+        ("-1.999999999", -2, 1),
+        ("0.000000001", 0, 1),
+        ("0.000001", 0, 1000),
+        ("0.001000", 0, 1000000),
+        ("0", 0, 0),
+        ("0.999000", 0, 999000000),
+        ("0.999999", 0, 999999000),
+        ("0.999999999", 0, 999999999),
+        ("1.000000001", 1, 1),
+        ("1.000001", 1, 1000),
+        ("1.001000", 1, 1000000),
+        ("1", 1, 0),
+        ("1.999000", 1, 999000000),
+        ("1.999999", 1, 999999000),
+        ("1.999999999", 1, 999999999),
+        ("-1350244992.023960108", -1350244993, 976039892),
+        ("-1350244992.02396010", -1350244993, 976039900),
+        ("-1350244992.3", -1350244993, 700000000),
+        ("-1350244992", -1350244992, 0),
+        ("0.0", 0, 0),
+        ("-1.3", -2, 700000000),
+        ("-1.0", -1, 0),
+        ("-0.0", 0, 0),
+        ("-0.1", -1, 900000000),
+        ("-0.01", -1, 990000000),
+        ("-0.99", -1, 10000000),
+        ("-0.98", -1, 20000000),
+        ("-1.1", -2, 900000000),
+        ("-1.01", -2, 990000000),
+        ("-2.99", -3, 10000000),
+        ("-5.98", -6, 20000000),
+    ]
+    for (text, seconds, nanos) in times {
+        let got = result.unwrap(gather_tar(pax_tar(pax_record(b"mtime", string.as_bytes(text)))))
+        if got[0].seconds != seconds || got[0].nanos != nanos {
+            return Error("mtime \(text) read as \(got[0].seconds) and \(got[0].nanos) ns")
+        }
+    }
+    let refused: List[
+        (String, limits.Error),
+    ] = [
+        ("1350244992.0239601089", Unsupported),
+        ("-1350244992.0239601089", Unsupported),
+        ("1.", Invalid),
+        (".5", Invalid),
+        ("-", Invalid),
+        ("+", Invalid),
+        ("-1.-1", Invalid),
+        ("99999999999999999999999999999999999999999999999", Invalid),
+        ("0.123456789abcdef", Invalid),
+        ("foo", Invalid),
+        ("\x00", Invalid),
+        ("𝟵𝟴𝟳𝟲𝟱.𝟰𝟯𝟮𝟭𝟬", Invalid),
+        ("98765﹒43210", Invalid),
+    ]
+    for (text, want) in refused {
+        if ended(gather_tar(pax_tar(pax_record(b"mtime", string.as_bytes(text))))) != Error(want) {
+            return Error("mtime \(text) has the wrong error")
+        }
+    }
+    Ok(())
+}
+
+/// A cut ZIP is refused unless the cut falls between two local records or just before the
+/// directory, where `zip.read` documents its fallback to local records.
+@test
+fn zip_prefixes_end_at_a_record() -> Result[(), String] waits {
+    for wide in [false, true] {
+        let whole = written_zip(wide)
+        let mut accepted = 0u64
+        for n in 0u64 .. list.len(whole) {
+            if zip_result(list.slice(whole, 0, n), limits.defaults(), 0) == Ok(()) {
+                let next = list.slice(whole, n, n + 4)
+                if next != b"PK\x03\x04" && next != b"PK\x01\x02" {
+                    return Error("accepted the first \(n) bytes")
+                }
+                accepted += 1
+            }
+        }
+        // Two boundaries between the three records, and one before the directory.
+        if accepted != 3 {
+            return Error("\(accepted) record boundaries accepted")
+        }
+    }
     Ok(())
 }

@@ -8,7 +8,8 @@ behavior. `suite/go` vendors Go's `src/archive/tar/testdata` and
 `src/archive/zip/testdata` at golang/go
 `ebe2feefc400f813aefdc8a036e66d2619da6649`, with Go's license in
 `suite/go/LICENSE`. `go_suite.hirsel` ports expectations from Go's tests, and
-`go_vectors.hirsel` holds in-test vectors from Go's `reader_test.go`.
+`go_vectors.hirsel` holds in-test vectors from Go's `reader_test.go`. The PAX tables in
+`go_conformance.hirsel` come from `reader_test.go` and `strconv_test.go`.
 Go is BSD-3-Clause licensed:
 
 ```text
