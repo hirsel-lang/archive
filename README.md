@@ -9,12 +9,23 @@ The reader applies PAX global headers as POSIX does, and a global record with
 an empty value deletes that keyword. GNU and V7 headers and sparse members
 are `Unsupported`. A star header, a second extended header before a member, a
 NUL in a PAX keyword and nonzero bytes after the two zero end blocks are
-`Invalid`, and a stream without those blocks is `Truncated`.
+`Invalid`, and a stream without those blocks is `Truncated`. A PAX time needs a
+digit on both sides of its point, and one with nonzero digits past the ninth is
+`Unsupported`: Go drops them. Header numbers are octal, with only NULs and spaces
+after the digits. Base-256 numbers, and digits after a NUL, are `Invalid`.
 
 `zip.read` uses a seekable source and delivers members in physical order. It
-checks the directory against the local headers and rejects intersecting
-records before decoding data. `zip.read_local` accepts a forward-only source
-ending after the last local record. It can find Deflate and Zstd descriptor
+needs the central directory: a ZIP that does not close with an end record, such
+as one cut between two entries, is `Truncated`. It checks the directory against
+the local headers before decoding data. Fields that differ, an entry the
+directory omits and bytes after the end record are `Invalid`, and intersecting
+records are `Overlap`. A ZIP64 locator signature directly before the end record
+always selects the ZIP64 directory, even when it is the tail of an entry comment.
+
+`zip.read_local` reads local records from a forward-only source without a
+directory. **It cannot notice missing entries:** a stream cut between two
+records reads as complete. Use it only for a ZIP that never had a directory, or
+when the length is known some other way. It can find Deflate and Zstd descriptor
 boundaries and buffers those entries within the configured bounds. A stored
 entry with a descriptor needs its size in a local header or central directory.
 Unix mode information is available only through the central directory.

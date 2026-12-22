@@ -75,15 +75,27 @@ fn go_zip_adversarial() -> Result[(), ()] waits {
         zip_result(go_zip_traversal_abs(), caps, 0) == Error(UnsafePath),
         "ZIP absolute path must refuse UnsafePath",
     )
-    // CVE-2021-33196 (1<<128 - 1 files) and TestBaseOffsetPlusOverflow.
-    check(
-        zip_result(go_zip_cve_2021_33196(), caps, 0) != Ok(()),
-        "CVE-2021-33196 huge entry count must be refused",
-    )
-    check(
-        zip_result(go_zip_base_offset_overflow(), caps, 0) != Ok(()),
-        "TestBaseOffsetPlusOverflow must be refused",
-    )
+    // CVE-2021-33196 (1<<128 - 1 files): the entry counts disagree. Once they agree, the count
+    // itself is refused before anything is allocated for it.
+    let mut huge = go_zip_cve_2021_33196()
+    check(zip_result(huge, caps, 0) == Error(Invalid), "CVE-2021-33196 entry counts")
+    let huge_end = list.len(huge) - 98
+    list.set_word_le(mut huge, huge_end + 24, 0xffffffffffffffffu64)
+    check(zip_result(huge, caps, 0) == Error(CountLimit), "CVE-2021-33196 huge entry count")
+    // TestBaseOffsetPlusOverflow: its end record counts a comment that is not there. With that and
+    // the fields ahead of the directory offset repaired, the offset near 1<<63 is what is refused.
+    let mut far = go_zip_base_offset_overflow()
+    check(zip_result(far, caps, 0) == Error(Truncated), "TestBaseOffsetPlusOverflow comment")
+    let far_end = list.len(far) - 98
+    list.set_word_le(mut far, far_end + 4, 44u64)
+    list.set_word_le(mut far, far_end + 16, 0u64)
+    list.set_word_le(mut far, far_end + 24, 1u64)
+    list.set_word_le(mut far, far_end + 32, 1u64)
+    list.set_word_le(mut far, list.len(far) - 18, 0u32)
+    list.set_word_le(mut far, list.len(far) - 2, 0u16)
+    check(zip_result(far, caps, 0) == Error(Invalid), "TestBaseOffsetPlusOverflow offset")
+    list.set_word_le(mut far, far_end + 48, far_end - 32)
+    check(zip_result(far, caps, 0) == Error(Truncated), "the repaired record reaches its directory")
     // Go opens the archives of TestIssue10957, 11146 and 12449 and fails later, if at all. Here
     // the directory refuses them: nonzero disk numbers are a multi-disk ZIP, including those in
     // bytes before the end record that spell a ZIP64 locator, and entry counts must agree.
@@ -312,25 +324,175 @@ fn go_pax_times() -> Result[(), String] waits {
     Ok(())
 }
 
-/// A cut ZIP is refused unless the cut falls between two local records or just before the
-/// directory, where `zip.read` documents its fallback to local records.
+/// Every cut ZIP lacks its end record, including one cut between two entries.
+/// `zip.read_local` reads those: without a directory nothing shows that entries are missing.
 @test
-fn zip_prefixes_end_at_a_record() -> Result[(), String] waits {
+fn zip_prefixes_are_truncated() -> Result[(), String] waits {
     for wide in [false, true] {
         let whole = written_zip(wide)
-        let mut accepted = 0u64
-        for n in 0u64 .. list.len(whole) {
-            if zip_result(list.slice(whole, 0, n), limits.defaults(), 0) == Ok(()) {
-                let next = list.slice(whole, n, n + 4)
-                if next != b"PK\x03\x04" && next != b"PK\x01\x02" {
-                    return Error("accepted the first \(n) bytes")
-                }
-                accepted += 1
+        let mut boundaries = 0u64
+        for n in 1u64 .. list.len(whole) {
+            let cut = list.slice(whole, 0, n)
+            if zip_result(cut, limits.defaults(), 0) != Error(Truncated) {
+                return Error("the first \(n) bytes are not Truncated")
+            }
+            if local_result(cut) == Ok(()) {
+                boundaries += 1
             }
         }
         // Two boundaries between the three records, and one before the directory.
-        if accepted != 3 {
-            return Error("\(accepted) record boundaries accepted")
+        if boundaries != 3 {
+            return Error("read_local read \(boundaries) cuts")
+        }
+        if zip_result(whole, limits.defaults(), 0) != Ok(()) {
+            return Error("the whole ZIP must read")
+        }
+    }
+    check(zip_result(b"", limits.defaults(), 0) == Error(Truncated), "empty input")
+    // A stored inner ZIP ends with an end record of its own.
+    let nested = nested_zip()
+    for n in 0u64 .. list.len(nested) {
+        if zip_result(list.slice(nested, 0, n), limits.defaults(), 0) == Ok(()) {
+            return Error("accepted the first \(n) bytes of a nested ZIP")
+        }
+    }
+    Ok(())
+}
+
+fn zip32_end(data: Bytes) -> (u64, u64) {
+    let end = list.len(data) - 22
+    let offset: u32 = list.word_le(data, end + 16)
+    (end, int.widen(offset))
+}
+
+fn central_width(data: Bytes, at: u64) -> u64 {
+    let name: u16 = list.word_le(data, at + 28)
+    let extra: u16 = list.word_le(data, at + 30)
+    let comment: u16 = list.word_le(data, at + 32)
+    46 + int.widen(name) + int.widen(extra) + int.widen(comment)
+}
+
+/// Remove one entry from the directory, leaving its local record and a consistent end record.
+fn unlisted(data: Bytes, index: u64) -> Bytes {
+    let (end, start) = zip32_end(data)
+    let mut at = start
+    for _ in 0u64 .. index {
+        at += central_width(data, at)
+    }
+    let width = central_width(data, at)
+    let mut out: Bytes = clone(list.slice(data, 0, at))
+    list.append(mut out, list.slice(data, at + width, list.len(data)))
+    let count: u16 = list.word_le(data, end + 8)
+    let moved = end - width
+    list.set_word_le(mut out, moved + 8, count - 1)
+    list.set_word_le(mut out, moved + 10, count - 1)
+    let size: u32 = int.narrow(moved - start)
+    list.set_word_le(mut out, moved + 12, size)
+    take out
+}
+
+/// The directory and the local records must list the same entries with the same fields.
+@test
+fn zip_directory_disagreement() -> Result[(), String] waits {
+    let whole = written_zip(false)
+    for index in 0u64 .. 3 {
+        if zip_result(unlisted(whole, index), limits.defaults(), 0) != Error(Invalid) {
+            return Error("entry \(index) is missing from the directory")
+        }
+    }
+    let (_, start) = zip32_end(whole)
+    // Flags, method, CRC, packed size, size and the name, in the directory only.
+    let fields: List[(u64, u8)] = [(9, 8), (10, 8), (16, 1), (20, 1), (24, 1), (46, 1)]
+    for (field, flip) in fields {
+        let mut data = clone(whole)
+        data[start + field] ^= flip
+        if zip_result(data, limits.defaults(), 0) != Error(Invalid) {
+            return Error("directory field \(field) may not differ")
+        }
+    }
+    Ok(())
+}
+
+/// Go archive/zip TestUnderSize: an entry that holds more bytes than its size states. Go's
+/// Deflate case, with Store and Zstd beside it.
+@test
+fn go_zip_under_size() -> Result[(), String] waits {
+    let whole = written_zip(false)
+    let (_, start) = zip32_end(whole)
+    let mut at = start
+    for index in 0u64 .. 3 {
+        let local: u32 = list.word_le(whole, at + 42)
+        let mut data = clone(whole)
+        list.set_word_le(mut data, at + 24, 1u32)
+        list.set_word_le(mut data, int.widen(local) + 22, 1u32)
+        if zip_result(data, limits.defaults(), 0) != Error(Invalid) {
+            return Error("entry \(index) is longer than its stated size")
+        }
+        at += central_width(whole, at)
+    }
+    Ok(())
+}
+
+/// Go archive/tar TestParseNumeric, through the 12-byte mtime field, cutting longer rows to it.
+/// Go also reads base-256 numbers (its first 21 nonempty rows) and text beside an inner NUL:
+/// this reader refuses both, since POSIX headers hold octal and readers disagree on the rest.
+@test
+fn go_tar_numbers() -> Result[(), String] waits {
+    let rows: List[
+        (Bytes, Option[i64]),
+    ] = [
+        (b"", Some(0)),
+        (b"\x80", None()),
+        (b"\x80\x00", None()),
+        (b"\x80\x00\x00", None()),
+        (b"\xbf", None()),
+        (b"\xbf\xff", None()),
+        (b"\xbf\xff\xff", None()),
+        (b"\xff", None()),
+        (b"\xff\xff", None()),
+        (b"\xff\xff\xff", None()),
+        (b"\xc0", None()),
+        (b"\xc0\x00", None()),
+        (b"\xc0\x00\x00", None()),
+        (b"\x87\x76\xa2\x22\xeb\x8a\x72\x61", None()),
+        (b"\x80\x00\x00\x00\x07\x76\xa2\x22\xeb\x8a\x72\x61", None()),
+        (b"\xf7\x76\xa2\x22\xeb\x8a\x72\x61", None()),
+        (b"\xff\xff\xff\xff\xf7\x76\xa2\x22\xeb\x8a\x72\x61", None()),
+        (b"\x80\x7f\xff\xff\xff\xff\xff\xff\xff", None()),
+        (b"\x80\x80\x00\x00\x00\x00\x00\x00\x00", None()),
+        (b"\xff\x80\x00\x00\x00\x00\x00\x00\x00", None()),
+        (b"\xff\x7f\xff\xff\xff\xff\xff\xff\xff", None()),
+        (b"\xf5\xec\xd1\xc7\x7e\x5f\x26\x48\x81\x9f\x8f\x9b", None()),
+        (b"0000000\x00", Some(0)),
+        (b" \x0000000\x00", None()),
+        (b" \x0000003\x00", None()),
+        (b"00000000227\x00", Some(151)),
+        (b"032033\x00 ", Some(13339)),
+        (b"320330\x00 ", Some(106712)),
+        (b"0000660\x00 ", Some(432)),
+        (b"\x00 0000660\x00 ", None()),
+        (b"0123456789ab", None()),
+        (b"0123456789\x00a", None()),
+        (b"01234567\x0089a", None()),
+        (b"0123\x7e\x5f\x264123", None()),
+    ]
+    for i in 0u64 .. list.len(rows) {
+        let (text, want) = view rows[i]
+        let mut data = raw_header(b"f", 48, 0)
+        for j in 0u64 .. list.len(text) {
+            data[136 + j] = text[j]
+        }
+        let sum = list.sum_bytes(data) - list.sum_bytes(list.slice(data, 148, 156)) + 8 * 32
+        put_octal(mut data, 148, sum)
+        list.append(mut data, repeat(b"\x00", 1024))
+        match (gather_tar(data), want) {
+            (Ok(got), Some(seconds)) => {
+                if got[0].seconds != seconds {
+                    return Error("row \(i) read as \(got[0].seconds)")
+                }
+            },
+            (Error(Invalid), None()) => {},
+            _ => return Error("row \(i) has the wrong outcome"),
         }
     }
     Ok(())

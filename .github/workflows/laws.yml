@@ -18,7 +18,7 @@ jobs:
     with:
       # Tests run in fresh directories, so the suite reads its corpus through a bound fixture.
       tests: . --grant Fs --fixture suite=suite
-      floors: '{". --grant Fs --fixture suite=suite": 20}'
+      floors: '{". --grant Fs --fixture suite=suite": 23}'
       required: |-
         hirsel.ai/archive@1/conformance/ar_index_and_envelope_errors
         hirsel.ai/archive@1/conformance/ar_interop
@@ -30,13 +30,16 @@ jobs:
         hirsel.ai/archive@1/conformance/go_pax_times
         hirsel.ai/archive@1/conformance/go_tar_adversarial
         hirsel.ai/archive@1/conformance/go_tar_truncation
+        hirsel.ai/archive@1/conformance/go_tar_numbers
         hirsel.ai/archive@1/conformance/go_zip_adversarial
+        hirsel.ai/archive@1/conformance/go_zip_under_size
         hirsel.ai/archive@1/conformance/repeated_paths
         hirsel.ai/archive@1/conformance/xz_bad_vectors
         hirsel.ai/archive@1/conformance/xz_checks_and_bounds
         hirsel.ai/archive@1/conformance/xz_continued_state
         hirsel.ai/archive@1/conformance/xz_good_vectors
         hirsel.ai/archive@1/conformance/xz_unsupported_vectors
-        hirsel.ai/archive@1/conformance/zip_prefixes_end_at_a_record
+        hirsel.ai/archive@1/conformance/zip_directory_disagreement
+        hirsel.ai/archive@1/conformance/zip_prefixes_are_truncated
         hirsel.ai/archive@1/conformance/zip_zstd_repeated_members
         hirsel.ai/archive@1/conformance/zip_zstd_writer_limits

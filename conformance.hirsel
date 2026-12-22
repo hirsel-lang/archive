@@ -179,6 +179,20 @@ fn zip_result(data: Bytes, caps: limits.Limits, depth: u64) -> Result[(), limits
     )
 }
 
+fn local_result(data: Bytes) -> Result[(), limits.Error] waits {
+    zip.read_local(
+        list.len(data),
+        limits.defaults(),
+        0,
+        scoped fn(at: u64, n: u64) -> Result[Bytes, limits.Error] {
+            range(data, at, n)
+        },
+        scoped fn(_event: zip.Event) -> Result[(), limits.Error] {
+            Ok(())
+        },
+    )
+}
+
 fn refusals(inflated: Bytes, nested: Bytes) waits {
     let names: Inline[
         Bytes,
@@ -257,9 +271,9 @@ fn refusals(inflated: Bytes, nested: Bytes) waits {
     result.unwrap(zip_result(inner, limits.defaults(), 1))
     let mut corrupt = local_zip()
     corrupt[list.len(corrupt) - 1] ^= 1
-    check(zip_result(corrupt, limits.defaults(), 0) == Error(Checksum), "ZIP CRC mismatch")
+    check(local_result(corrupt) == Error(Checksum), "ZIP CRC mismatch")
     let short = list.slice(corrupt, 0, list.len(corrupt) - 1)
-    check(zip_result(short, limits.defaults(), 0) == Error(Truncated), "ZIP short body")
+    check(local_result(short) == Error(Truncated), "ZIP short body")
 }
 
 @test
@@ -284,7 +298,6 @@ fn archive_conformance() -> Result[(), ()] waits {
     list.clear(mut expected)
     list.push(mut expected, Expected(name: b"a.txt", body: fixture_text()))
     read_zip(local_zip(), expected, true, 0)
-    read_zip(local_zip(), expected, false, 0)
     list.clear(mut expected)
     list.push(mut expected, Expected(name: b"compressed.bin", body: take plain))
     list.push(mut expected, Expected(name: b"z.txt", body: fixture_text()))

@@ -8,21 +8,33 @@ fn directory_info(
     size: u64,
     mut budget: limits.Budget,
     source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
-) -> Result[Option[DirectoryInfo], limits.Error] waits {
+) -> Result[DirectoryInfo, limits.Error] waits {
     if size < 22 {
-        return Ok(None())
+        return Error(Truncated)
     }
     let width = order.min(size, 22 + MAX16)
     let start = size - width
     let tail = limits.fetch(mut budget, size, start, width, source)?
     let mut i = width - 22
+    let mut trailing = false
     while true {
         let signature: u32 = list.word_le(tail, i)
-        if signature == END && u16_at(tail, i + 20) == width - i - 22 {
-            break
+        if signature == END {
+            let comment = u16_at(tail, i + 20)
+            let rest = width - i - 22
+            if comment == rest {
+                break
+            }
+            trailing = trailing || comment < rest
         }
         if i == 0 {
-            return Ok(None())
+            return Error(
+                if trailing {
+                    Invalid
+                } else {
+                    Truncated
+                },
+            )
         }
         i -= 1
     }
@@ -40,18 +52,16 @@ fn directory_info(
         let locator = limits.fetch(mut budget, size, eocd - 20, 20, source)?
         let signature: u32 = list.word_le(locator, 0)
         if signature == LOCATOR64 {
-            return Ok(Some(
-                zip64_directory(
-                    locator,
-                    eocd - 20,
-                    disk_count,
-                    count,
-                    length,
-                    offset,
-                    mut budget,
-                    source,
-                )?,
-            ))
+            return zip64_directory(
+                locator,
+                eocd - 20,
+                disk_count,
+                count,
+                length,
+                offset,
+                mut budget,
+                source,
+            )
         }
     }
     if disk_count != count
@@ -62,7 +72,7 @@ fn directory_info(
         || length == MAX32 {
         return Error(Invalid)
     }
-    Ok(Some(DirectoryInfo(offset: offset, end: eocd, count: count)))
+    Ok(DirectoryInfo(offset: offset, end: eocd, count: count))
 }
 
 fn zip64_directory(
@@ -270,6 +280,23 @@ fn location(
     Ok(Location(body: body, end: record_end))
 }
 
+// Data between records is allowed, but a record the directory omits is not.
+fn no_unlisted_record(
+    at: u64,
+    next: u64,
+    mut budget: limits.Budget,
+    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
+) -> Result[(), limits.Error] waits {
+    if next - at < 4 {
+        return Ok(())
+    }
+    let signature: u32 = list.word_le(limits.fetch(mut budget, next, at, 4, source)?, 0)
+    if signature == LOCAL {
+        return Error(Invalid)
+    }
+    Ok(())
+}
+
 fn read_directory(
     dir: DirectoryInfo,
     caps: limits.Limits,
@@ -304,10 +331,12 @@ fn read_directory(
     let mut previous = 0u64
     for record in records {
         limits.record_start(record.numbers.offset, previous, dir.offset)?
+        no_unlisted_record(previous, record.numbers.offset, mut budget, source)?
         let span = location(record, dir.offset, caps, mut budget, source)?
         previous = span.end
         list.push(mut locations, span)
     }
+    no_unlisted_record(previous, dir.offset, mut budget, source)?
     for i in 0u64 .. dir.count {
         read_entry(records[i], locations[i].body, caps, mut budget, source, receive)?
     }
@@ -653,8 +682,9 @@ fn read_local_members(
     )
 }
 
-/// Read a seekable ZIP using its central directory, falling back to local
-/// records when the input ends at a record boundary without a directory.
+/// Read a seekable ZIP using its central directory. An input that does not
+/// close with an end record is Truncated. A directory that disagrees with the
+/// local records, or omits one, is Invalid.
 /// Members are delivered by local-header offset. Commit effects only on Ok.
 pub fn read(
     size: u64,
@@ -664,16 +694,13 @@ pub fn read(
     receive: scoped fn(Event) -> Result[(), limits.Error] waits,
 ) -> Result[(), limits.Error] waits {
     let mut budget = limits.new_budget(caps, size, depth)?
-    if size == 0 {
-        return Error(Truncated)
-    }
-    match directory_info(size, mut budget, source)? {
-        Some(dir) => read_directory(dir, caps, mut budget, source, receive),
-        None() => read_local_members(size, caps, mut budget, source, receive),
-    }
+    let dir = directory_info(size, mut budget, source)?
+    read_directory(dir, caps, mut budget, source, receive)
 }
 
-/// Read a directory-free stream with forward-only source requests. Local
+/// Read a directory-free stream with forward-only source requests. A stream
+/// cut between two records reads as complete: only a directory can show that
+/// entries are missing. Local
 /// Deflate and Zstd records with unknown sizes are buffered up to the limits
 /// until their descriptor validates. Store records require a local size.
 /// Only regular files and directories are exposed.

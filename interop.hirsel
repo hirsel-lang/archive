@@ -262,8 +262,12 @@ fn repeated_paths() -> Result[(), ()] waits {
     list.truncate(mut tar_bytes, 1024)
     list.append(mut tar_bytes, gnu_ustar_tar())
     check(safe_extract.inspect_tar(tar_bytes, limits.defaults()) == Error(Overlap), "duplicate TAR")
-    let mut zip_bytes = local_zip()
-    list.append(mut zip_bytes, local_zip())
+    let mut zip_bytes = written_zip(false)
+    for at in 0u64 .. list.len(zip_bytes) - 5 {
+        if list.slice(zip_bytes, at, at + 5) == b"d.txt" {
+            zip_bytes[at] = b'a'
+        }
+    }
     check(safe_extract.inspect_zip(zip_bytes, limits.defaults()) == Error(Overlap), "duplicate ZIP")
     Ok(())
 }
