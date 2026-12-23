@@ -1,0 +1,84 @@
+/// Read the same input and emit the same requested member in both modes.
+fn scan(
+    data: Bytes,
+    caps: archive.limits.Limits,
+    name: Bytes,
+    mut inflated: u64,
+) -> Result[Bytes, archive.limits.Error] waits {
+    let mut found = false
+    let mut keep = false
+    let mut body: Bytes = list.new()
+    archive.zip.read(
+        list.len(data),
+        caps,
+        0,
+        scoped fn(at: u64, n: u64) -> Result[Bytes, archive.limits.Error] {
+            Ok(clone(list.slice(data, at, at + n)))
+        },
+        scoped fn(e: archive.zip.Event) -> Result[(), archive.limits.Error] {
+            match e {
+                ZipEntry(m) => {
+                    keep = m.name == name
+                    if keep && found {
+                        return Error(Overlap)
+                    }
+                    found = found || keep
+                },
+                ZipData(chunk) => {
+                    inflated += list.len(chunk)
+                    if keep {
+                        list.append(mut body, chunk)
+                    }
+                },
+            }
+            Ok(())
+        },
+    )?
+    if !found {
+        return Error(Missing)
+    }
+    Ok(take body)
+}
+
+pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
+    let Some(mode) = args.get(argv, 0) else {
+        return Error(Exit(status: 1))
+    }
+    let Some(path) = args.get(argv, 1) else {
+        return Error(Exit(status: 1))
+    }
+    if args.len(argv) != 2 || (mode != "part" && mode != "scan") {
+        return Error(Exit(status: 1))
+    }
+    let name = string.as_bytes(path)
+    let mut caps = archive.limits.defaults()
+    caps.entries = 10000
+    let mut data: Bytes = list.new()
+    let mut chunk: Bytes = list.with_capacity(65536)
+    loop {
+        list.clear(mut chunk)
+        let n = stdin.read(input, mut chunk, Never) ?=> |_| Exit(status: 2)
+        if n == 0 {
+            break
+        }
+        if n > caps.input_bytes - list.len(data) {
+            return Error(Exit(status: 3))
+        }
+        list.append(mut data, chunk)
+    }
+    let mut inflated = 0u64
+    let body = if mode == "scan" {
+        scan(data, caps, name, mut inflated) ?=> |_| Exit(status: 3)
+    } else {
+        let mut dir = archive.zip.directory(take data, caps, 0) ?=> |_| Exit(status: 3)
+        let selected = archive.zip.part(mut dir, name) ?=> |_| Exit(status: 3)
+        inflated = list.len(selected)
+        take selected
+    }
+    stdout.write_bytes(out, body) ?=> |_| Exit(status: 4)
+    stderr.write_line(
+        err, "hirsel-perf {\"prior_ops\":0,\"cache_hit\":false,\"helpers\":[],\"visited_bytes\":\(inflated),\"returned_bytes\":\(list.len(body))}",
+    )
+        ?=> |_| Exit(status: 4)
+    Ok(())
+}

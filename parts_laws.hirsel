@@ -137,3 +137,90 @@ fn zip_part_conflicts() -> Result[(), ()] waits {
     refuses_directory(list.slice(link, 0, list.len(link) - 1), caps, 0, Truncated)
     Ok(())
 }
+
+/// Replay the Go rows in go_suite.hirsel against both public readers.
+/// A directory cannot give a file and a folder the same lookup key.
+@test
+fn zip_selected_go(suite: Dir) -> Result[(), String] waits {
+    for r in zip_rows() {
+        if let Oracle = r.outcome {
+            continue
+        }
+        let data = input(suite, r.path)?
+        let caps = limits.defaults()
+        if r.path == "zip/dupdir.zip" {
+            refuses_directory(data, caps, 0, Overlap)
+            continue
+        }
+        match r.outcome {
+            Reads(wants) => {
+                let all = gather_zip(data) ?=> |_| "\(r.path) scan failed"
+                same(suite, r.path, wants, all)?
+                let mut dir = zip.directory(take data, caps, 0) ?=> |_| "\(r.path) open failed"
+                let items = zip.members(dir)
+                if list.len(items) != list.len(all) {
+                    return Error("\(r.path) directory length")
+                }
+                for j in 0u64 .. list.len(all) {
+                    let i = list.len(all) - j - 1
+                    let m = items[i]
+                    if m.name != all[i].name || m.size != all[i].size || m.kind != all[i].kind {
+                        return Error("\(r.path) member \(i)")
+                    }
+                    let body = zip.part(mut dir, m.name)
+                    if m.kind == Folder {
+                        if body != Error(Invalid) {
+                            return Error("\(r.path) read folder")
+                        }
+                    } else if body != Ok(clone(all[i].body)) {
+                        return Error("\(r.path) body \(i)")
+                    }
+                }
+            },
+            Refused(e) => refuses_directory(data, caps, 0, e),
+            Rejects => {
+                if let Ok(_) = zip.directory(take data, caps, 0) {
+                    return Error("\(r.path) accepted")
+                }
+            },
+            _ => return Error("\(r.path) unclassified"),
+        }
+    }
+    Ok(())
+}
+
+@test
+fn zip_part_edges() -> Result[(), ()] waits {
+    let caps = limits.defaults()
+    for wide in [false, true] {
+        let data = written_zip(wide)
+        for end in 0u64 .. list.len(data) {
+            if let Ok(_) = zip.directory(clone(list.slice(data, 0, end)), caps, 0) {
+                fail("accepted a prefix")
+            }
+        }
+    }
+    let data = written_zip(true)
+    let locator = list.len(data) - 42
+    let at: u64 = list.word_le(data, locator + 8)
+    let mut broken = clone(data)
+    list.set_word_le(mut broken, locator + 8, 0xffffffffffffffffu64)
+    refuses_directory(broken, caps, 0, Truncated)
+    for field in [4u64, 24u64, 32u64, 40u64, 48u64] {
+        broken = clone(data)
+        list.set_word_le(mut broken, at + field, 0xffffffffffffffffu64)
+        refuses_directory(broken, caps, 0, Invalid)
+    }
+    broken = clone(data)
+    list.set_word_le(mut broken, locator + 16, 2u32)
+    refuses_directory(broken, caps, 0, Unsupported)
+    // Only the declaration changes. Reject before asking for the body.
+    let mut high = python_zip()
+    let (_, first) = zip32_end(high)
+    let second = first + central_width(high, first)
+    let local: u32 = list.word_le(high, second + 42)
+    list.set_word_le(mut high, second + 24, 16777216u32)
+    list.set_word_le(mut high, int.widen(local) + 22, 16777216u32)
+    refuses_directory(high, caps, 0, RatioLimit)
+    Ok(())
+}

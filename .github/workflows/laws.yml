@@ -20,7 +20,7 @@ jobs:
       seed-sha256: 02f5814e9f9b7ccfe7e20e2467185fdc2b4fef3702508156ac2e5f98a6f3119e
       # Tests run in fresh directories, so the suite reads its corpus through a bound fixture.
       tests: . --grant Fs --fixture suite=suite
-      floors: '{". --grant Fs --fixture suite=suite": 27}'
+      floors: '{". --grant Fs --fixture suite=suite": 29}'
       required: |-
         hirsel.ai/archive@1/conformance/ar_index_and_envelope_errors
         hirsel.ai/archive@1/conformance/ar_interop
@@ -44,6 +44,8 @@ jobs:
         hirsel.ai/archive@1/conformance/zip_directory_disagreement
         hirsel.ai/archive@1/conformance/zip_part_budget
         hirsel.ai/archive@1/conformance/zip_part_conflicts
+        hirsel.ai/archive@1/conformance/zip_part_edges
+        hirsel.ai/archive@1/conformance/zip_selected_go
         hirsel.ai/archive@1/conformance/zip_selected_bodies
         hirsel.ai/archive@1/conformance/zip_selective_integrity
         hirsel.ai/archive@1/conformance/zip_prefixes_are_truncated

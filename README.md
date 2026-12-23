@@ -256,3 +256,44 @@ Hirsel toolchain's `std@1`. Run its conformance law from the repository root:
 ```sh
 hirsel test . --all --locked --rerun --grant Fs --fixture suite=suite
 ```
+
+### Selective ZIP conformance and workload
+
+`zip_selected_go` exercises all 32 ZIP inputs in the table above. For 23 it
+checks the full scan against Go, then reads each body by name in reverse
+order and checks the metadata and every byte against the scan. The two
+rejections and six policy refusals are the same as for the scan (each
+reason is beside its row in `zip_rows`). One additional refusal is
+`dupdir.zip`. Go and the sequential reader can enumerate both `a/b` and
+`a/b/`. The selective reader refuses that file and folder collision as
+`Overlap`. The PNG is an oracle. The 24 sparse Zip64 images use the
+range reader since they are virtual archives. `zip_part_edges` tests the
+in-memory reader with both widths, every proper prefix, inconsistent
+64-bit fields and a declared expansion above the ratio limit.
+
+The `bench` program reads an archive on stdin and writes the complete
+requested body on stdout. Compare `part` with `scan` on archives with a
+unique regular member of that name. Each mode allows 10,000 entries
+and uses the other default limits. In a fresh workspace containing this
+checkout as `archive`, run
+
+```sh
+echo 'pkg_v1.Workspace(members: ["archive", "archive/bench"])' > hirsel.hdata
+hirsel lock .
+hirsel build archive/bench --release --frozen -o reader
+./reader part shared.xml < input.zip > selected
+./reader scan shared.xml < input.zip > scanned
+cmp selected scanned
+```
+
+For the late-member workload use Deflate level 6 and 9,999 entries
+`p0000` through `p9998`, each four copies of bytes 0 through 255. End with
+`shared.xml`, a UTF-8 `<sst xmlns="urn:labels">` containing 1,024 or 32,768
+copies of `<si><t>item 00000000 &amp; café</t></si>` numbered from zero
+in eight decimal digits without whitespace between elements, then `</sst>`.
+Compare both outputs with the original XML. Only the last member's
+compressed bytes should be decoded by `part`. Count transport of the
+archive itself separately from accesses to compressed bodies.
+The program reports cold process state and byte counts to stderr for
+`hirsel-perf`. Visited bytes count expanded member data, including bodies
+discarded by the scan. Returned bytes count the requested body.
