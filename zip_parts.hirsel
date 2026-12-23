@@ -44,6 +44,11 @@ fn index_parts(
 
 /// Validate all declarations, local spans and names without inflating bodies.
 /// Pass zero for the outermost archive and increase depth for nested inputs.
+/// Central header bytes are the sole lookup keys. An unflagged non-ASCII
+/// name uses an unknown code page, so a different Unicode spelling alone
+/// cannot contradict it. Ignore unknown versions and stale name CRCs.
+/// Contradictory names and names claimed by another entry remain listed
+/// but reading either returns NameConflict with the requested key.
 pub fn directory(
     take input: Bytes,
     caps: limits.Limits,
@@ -55,7 +60,7 @@ pub fn directory(
         Ok(clone(list.slice(input, at, at + n)))
     }
     let info = directory_info(size, mut budget, source)?
-    let (take records, take locations) = validate_directory(info, caps, mut budget, source)?
+    let (take records, take locations) = validate_directory(true, info, caps, mut budget, source)?
     let names = index_parts(records, caps)?
     Ok(Directory(
         input: take input,
@@ -84,6 +89,7 @@ pub fn lookup(dir: Directory, name: Bytes) -> Option[Member] {
     Some(member(dir.records[i]))
 }
 
+/// NameConflict is returned before the sink receives any bytes.
 /// Do not publish facts from this member until stream_part returns Ok.
 /// Late size or CRC errors invalidate every chunk. Keep a caller error
 /// such as an XML failure outside the sink and return an archive error
@@ -96,6 +102,9 @@ pub fn stream_part(
     limits.step(mut dir.budget)?
     let Some(i) = map.get(dir.names, name) else {
         return Error(Missing)
+    }
+    if dir.locations[i].conflict {
+        return Error(NameConflict(clone(name)))
     }
     let rec = dir.records[i]
     if rec.kind != Regular {

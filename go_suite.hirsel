@@ -524,7 +524,7 @@ fn gather(path: String, data: Bytes) -> Result[List[Got], limits.Error] waits {
 fn ended(r: Result[List[Got], limits.Error]) -> Result[u64, limits.Error] {
     match r {
         Ok(rows) => Ok(list.len(rows)),
-        Error(e) => Error(e),
+        Error(e) => Error(clone(e)),
     }
 }
 
@@ -599,7 +599,7 @@ fn check_row(d: Dir, r: Row) -> Result[(), String] waits {
             Error(_) => Ok(()),
         },
         Refused(e) => {
-            if ended(gather(path, input(d, path)?)) != Error(e) {
+            if ended(gather(path, input(d, path)?)) != Error(clone(e)) {
                 return Error("\(path): not refused with the README's error")
             }
             Ok(())
@@ -690,7 +690,7 @@ fn p(src: Src, len: u64) -> Piece {
 }
 
 fn cut(pieces: List[Piece], go: GoEnd, want: Result[u64, limits.Error]) -> Cut {
-    Cut(pieces: clone(pieces), go: go, want: want)
+    Cut(pieces: clone(pieces), go: go, want: clone(want))
 }
 
 /// TestReadTruncation's inputs with Go's outcome, then Hirsel's, derived from

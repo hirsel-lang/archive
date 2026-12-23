@@ -111,7 +111,7 @@ fn go_zip_adversarial() -> Result[(), ()] waits {
         (go_zip_cve_2021_39293(), limits.Invalid, "CVE-2021-39293"),
         (go_zip_cve_2021_41772(), limits.UnsafePath, "CVE-2021-41772"),
     ] {
-        check(zip_result(data, caps, 0) == Error(want), name)
+        check(zip_result(data, caps, 0) == Error(clone(want)), name)
     }
     check(
         zip_result(go_zip_overlap_bomb(), caps, 0) == Error(Overlap),
@@ -237,7 +237,8 @@ fn go_pax_records() -> Result[(), String] waits {
         ("18446744073709551616", limits.Invalid),
         ("-1", limits.Invalid),
     ] {
-        if ended(gather_tar(pax_tar(pax_record(b"size", string.as_bytes(value))))) != Error(want) {
+        if ended(gather_tar(pax_tar(pax_record(b"size", string.as_bytes(value)))))
+            != Error(clone(want)) {
             return Error("size \(value) has the wrong error")
         }
     }
@@ -317,7 +318,8 @@ fn go_pax_times() -> Result[(), String] waits {
         ("98765﹒43210", Invalid),
     ]
     for (text, want) in refused {
-        if ended(gather_tar(pax_tar(pax_record(b"mtime", string.as_bytes(text))))) != Error(want) {
+        if ended(gather_tar(pax_tar(pax_record(b"mtime", string.as_bytes(text)))))
+            != Error(clone(want)) {
             return Error("mtime \(text) has the wrong error")
         }
     }

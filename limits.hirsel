@@ -4,6 +4,7 @@ pub type Error: key =
     Truncated
     | Invalid
     | Missing
+    | NameConflict(Bytes)
     | Unsupported
     | UnsafePath
     | UnsafeLink

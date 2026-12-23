@@ -314,7 +314,7 @@ fn chunks(
         }
         let produced = list.len(out) - before
         if size > bound - produced {
-            return Error(reason)
+            return Error(clone(reason))
         }
         if let Some(expected) = header.size {
             if size > expected - produced {

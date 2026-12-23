@@ -145,9 +145,17 @@ fn central(
         offset: u32_at(fixed, 42),
         disk: u16_at(fixed, 34),
     )
-    let numbers = sizes64(nums, list.slice(data, name_width, list.len(data)), mut budget)?
+    let mut paths: List[Bytes] = list.new()
+    let numbers = extra_fields(
+        name,
+        mut paths,
+        nums,
+        list.slice(data, name_width, list.len(data)),
+        mut budget,
+    )?
     let kind = entry_kind(name, fixed[5], u32_at(fixed, 38))?
     let record = Record(
+        paths: take paths,
         name: take name,
         kind: kind,
         method: method,
@@ -180,13 +188,21 @@ fn local(
     let name: Bytes = clone(list.slice(data, 0, name_width))
     check_name(name, flags, caps)?
     let nums = Numbers(size: u32_at(fixed, 22), packed: u32_at(fixed, 18), offset: 0, disk: 0)
-    let numbers = sizes64(nums, list.slice(data, name_width, list.len(data)), mut budget)?
+    let mut paths: List[Bytes] = list.new()
+    let numbers = extra_fields(
+        name,
+        mut paths,
+        nums,
+        list.slice(data, name_width, list.len(data)),
+        mut budget,
+    )?
     let kind: limits.Kind = if slash_end(name) {
         Folder
     } else {
         Regular
     }
     let record = Record(
+        paths: take paths,
         name: take name,
         kind: kind,
         method: method,
@@ -243,7 +259,62 @@ fn descriptor_end(
     Error(Invalid)
 }
 
+fn comparable(rec: Record) -> bool {
+    if (rec.flags & 0x800) != 0 {
+        return true
+    }
+    for byte in rec.name {
+        if byte >= 128 {
+            return false
+        }
+    }
+    true
+}
+
+fn disagrees(rec: Record) -> bool {
+    if list.is_empty(rec.paths) {
+        return false
+    }
+    let known = comparable(rec)
+    for path in rec.paths {
+        if path != rec.paths[0] || (known && path != rec.name) {
+            return true
+        }
+    }
+    false
+}
+
+// A legacy spelling may have a Unicode equivalent supplied by its header.
+fn same_name(a: Record, b: Record) -> bool {
+    if disagrees(a) || disagrees(b) {
+        return false
+    }
+    if !list.is_empty(a.paths) && !list.is_empty(b.paths) {
+        return a.paths[0] == b.paths[0]
+    }
+    if !list.is_empty(a.paths) && comparable(b) {
+        return a.paths[0] == b.name
+    }
+    if !list.is_empty(b.paths) && comparable(a) {
+        return b.paths[0] == a.name
+    }
+    a.name == b.name
+}
+
+fn claim(mut claims: Map[Bytes, u64], name: Bytes, index: u64) {
+    if let Some(owner) = map.get(claims, name) {
+        if owner != index {
+            map.insert(mut claims, clone(name), 0xffffffffffffffffu64)
+        }
+    } else {
+        map.insert(mut claims, clone(name), index)
+    }
+}
+
 fn location(
+    selective: bool,
+    index: u64,
+    mut claims: Map[Bytes, u64],
     rec: Record,
     end: u64,
     caps: limits.Limits,
@@ -251,10 +322,23 @@ fn location(
     source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
 ) -> Result[Location, limits.Error] waits {
     let (local_rec, body) = local(rec.numbers.offset, end, caps, mut budget, source)?
-    if local_rec.name != rec.name
-        || local_rec.method != rec.method
-        || local_rec.flags != rec.flags {
+    if local_rec.method != rec.method || (local_rec.flags & 0xf7ff) != (rec.flags & 0xf7ff) {
         return Error(Invalid)
+    }
+    let conflict = !same_name(rec, local_rec)
+    if !selective && (conflict || rec.name != local_rec.name || rec.flags != local_rec.flags) {
+        return Error(Invalid)
+    }
+    if selective {
+        if local_rec.name != rec.name {
+            claim(mut claims, local_rec.name, index)
+        }
+        for path in rec.paths {
+            claim(mut claims, path, index)
+        }
+        for path in local_rec.paths {
+            claim(mut claims, path, index)
+        }
     }
     let size = rec.numbers.size
     let packed = rec.numbers.packed
@@ -277,7 +361,7 @@ fn location(
     } else {
         data_end
     }
-    Ok(Location(body: body, end: record_end))
+    Ok(Location(body: body, end: record_end, conflict: conflict))
 }
 
 // Data between records is allowed, but a record the directory omits is not.
@@ -298,6 +382,7 @@ fn no_unlisted_record(
 }
 
 fn validate_directory(
+    selective: bool,
     dir: DirectoryInfo,
     caps: limits.Limits,
     mut budget: limits.Budget,
@@ -326,16 +411,37 @@ fn validate_directory(
             order.compare(a.numbers.offset, b.numbers.offset)
         },
     )
+    let mut claims: Map[Bytes, u64] = map.new()
     let mut locations: List[Location] = list.with_capacity(dir.count)
     let mut previous = 0u64
     for record in records {
         limits.record_start(record.numbers.offset, previous, dir.offset)?
         no_unlisted_record(previous, record.numbers.offset, mut budget, source)?
-        let span = location(record, dir.offset, caps, mut budget, source)?
+        let span = location(
+            selective,
+            list.len(locations),
+            mut claims,
+            record,
+            dir.offset,
+            caps,
+            mut budget,
+            source,
+        )?
         previous = span.end
         list.push(mut locations, span)
     }
     no_unlisted_record(previous, dir.offset, mut budget, source)?
+    // Resolve only after all local and central claims are known, so a
+    // later entry cannot silently shadow an earlier requested name.
+    if map.len(claims) != 0 {
+        for i in 0u64 .. list.len(records) {
+            if let Some(owner) = map.get(claims, records[i].name) {
+                if owner != i {
+                    locations[i].conflict = true
+                }
+            }
+        }
+    }
     Ok((take records, take locations))
 }
 
@@ -410,13 +516,13 @@ fn decompress(
                 max_output - decoded,
             ) {
                 Ok(info) => info,
-                Error(TooLarge()) => return Error(over_limit),
+                Error(TooLarge()) => return Error(clone(over_limit)),
                 Error(_) => return Error(Invalid),
             }
         } else if let Some(mut d) = zstd {
             match std.zstd.decode_step(mut d, mut piece, input, lo, list.len(input)) {
                 Ok(info) => info,
-                Error(TooLarge()) => return Error(over_limit),
+                Error(TooLarge()) => return Error(clone(over_limit)),
                 Error(WindowTooLarge(_)) => return Error(WindowLimit),
                 Error(_) => return Error(Invalid),
             }
@@ -644,6 +750,9 @@ fn read_local_records(
     let mut at = 0u64
     while at < size {
         let (take rec, payload) = local(at, size, caps, mut budget, source)?
+        if disagrees(rec) {
+            return Error(Invalid)
+        }
         if (rec.flags & 8) != 0 {
             at = read_local_descriptor(take rec, payload, size, caps, mut budget, source, receive)?
         } else {
@@ -690,7 +799,7 @@ pub fn read(
 ) -> Result[(), limits.Error] waits {
     let mut budget = limits.new_budget(caps, size, depth)?
     let dir = directory_info(size, mut budget, source)?
-    let (records, locations) = validate_directory(dir, caps, mut budget, source)?
+    let (records, locations) = validate_directory(false, dir, caps, mut budget, source)?
     for i in 0u64 .. dir.count {
         read_entry(records[i], locations[i].body, caps, mut budget, source, receive)?
     }

@@ -38,6 +38,7 @@ type Numbers {
 }
 
 type Record {
+    paths: List[Bytes],
     name: Bytes,
     kind: limits.Kind,
     method: Method,
@@ -48,6 +49,7 @@ type Record {
 }
 
 type Location {
+    conflict: bool,
     body: u64,
     end: u64,
 }
@@ -121,11 +123,16 @@ fn entry_kind(name: Bytes, system: u8, attributes: u64) -> Result[limits.Kind, l
     Ok(Regular)
 }
 
-fn sizes64(
+// APPNOTE 4.6.9. Only version 1 with a matching CRC describes this
+// header. Preserve every valid claim, including repeated extra fields.
+fn extra_fields(
+    name: Bytes,
+    mut paths: List[Bytes],
     fixed: Numbers,
     extra: Bytes,
     mut budget: limits.Budget,
 ) -> Result[Numbers, limits.Error] {
+    let mut checksum: Option[u32] = None()
     let mut values = fixed
     let mut seen = false
     let mut at = 0u64
@@ -139,6 +146,16 @@ fn sizes64(
         at += 4
         if width > list.len(extra) - at {
             return Error(Invalid)
+        }
+        if tag == 0x7075 && width > 5 && extra[at] == 1 {
+            if let None = checksum {
+                checksum = Some(std.crc32.hash(name))
+            }
+            let crc: u32 = list.word_le(extra, at + 1)
+            let path = list.slice(extra, at + 5, at + width)
+            if checksum == Some(crc) && string.is_utf8(path) {
+                list.push(mut paths, clone(path))
+            }
         }
         if tag == 1 {
             if seen {

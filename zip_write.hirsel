@@ -252,6 +252,7 @@ fn write_files(
         limits.ratio(size, packed, caps.ratio)?
         let wide = force_zip64 || size >= MAX32 || packed >= MAX32 || written >= MAX32
         let rec = Record(
+            paths: list.new(),
             name: clone(input.name),
             kind: kind,
             method: input.method,

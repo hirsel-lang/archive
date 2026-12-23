@@ -224,3 +224,89 @@ fn zip_part_edges() -> Result[(), ()] waits {
     refuses_directory(high, caps, 0, RatioLimit)
     Ok(())
 }
+
+fn unicode_field(raw: Bytes, path: Bytes) -> Bytes {
+    let mut field = b"\x75\x70\x00\x00\x01\x00\x00\x00\x00"
+    let width: u16 = int.narrow(5 + list.len(path))
+    list.set_word_le(mut field, 2, width)
+    list.set_word_le(mut field, 5, std.crc32.hash(raw))
+    list.append(mut field, path)
+    take field
+}
+
+// Insert an extra field into just the first central header.
+fn with_path(data: Bytes, field: Bytes) -> Bytes {
+    let (end, start) = zip32_end(data)
+    let at = start + central_width(data, start)
+    let mut out: Bytes = clone(list.slice(data, 0, at))
+    list.append(mut out, field)
+    list.append(mut out, list.slice(data, at, list.len(data)))
+    let width: u16 = list.word_le(data, start + 30)
+    let more: u16 = int.narrow(list.len(field))
+    list.set_word_le(mut out, start + 30, width + more)
+    let size: u32 = int.narrow(end - start + list.len(field))
+    list.set_word_le(mut out, end + list.len(field) + 12, size)
+    take out
+}
+
+fn conflict(mut dir: zip.Directory, name: Bytes) waits {
+    let outcome = zip.stream_part(
+        mut dir,
+        name,
+        scoped fn(_: Bytes) -> Result[(), limits.Error] {
+            fail("body before name check")
+        },
+    )
+    check(outcome == Error(NameConflict(clone(name))), "wrong conflict name")
+    check(zip.part(mut dir, name) == Error(NameConflict(clone(name))), "conflict on repeat")
+}
+
+@test
+fn zip_part_names() -> Result[(), ()] waits {
+    let caps = limits.defaults()
+    let data = written_zip(false)
+    let mut changed = clone(data)
+    changed[30] = b'q'
+    let mut dir = result.unwrap(zip.directory(take changed, caps, 0))
+    conflict(mut dir, b"a.txt")
+    check(zip.part(mut dir, b"q.txt") == Error(Missing), "local name not indexed")
+    check(zip.part(mut dir, b"d.txt") == Ok(fixture_text()), "unrelated name")
+
+    // A one-way claim also conflicts with the otherwise sound second member.
+    let alias = unicode_field(b"a.txt", b"d.txt")
+    let cross = with_path(data, alias)
+    check(zip_result(cross, caps, 0) == Error(Invalid), "scan rejects alternate names")
+    dir = result.unwrap(zip.directory(take cross, caps, 0))
+    conflict(mut dir, b"a.txt")
+    conflict(mut dir, b"d.txt")
+    check(zip.part(mut dir, b"z.txt") == Ok(fixture_text()), "independent member")
+
+    let mut stale = clone(alias)
+    stale[5] ^= 1
+    let mut future = clone(alias)
+    future[4] = 2
+    for extra in [stale, future, unicode_field(b"a.txt", b"a.txt")] {
+        dir = result.unwrap(zip.directory(with_path(data, extra), caps, 0))
+        check(zip.part(mut dir, b"a.txt") == Ok(fixture_text()), "ignored or equivalent path")
+        check(zip.part(mut dir, b"d.txt") == Ok(fixture_text()), "ignored claim")
+    }
+    let mut ascii = clone(data)
+    ascii[7] ^= 8
+    dir = result.unwrap(zip.directory(take ascii, caps, 0))
+    check(zip.part(mut dir, b"a.txt") == Ok(fixture_text()), "same name under either flag")
+
+    // Unknown code page, so the Unicode representation alone cannot contradict it.
+    let mut legacy = clone(data)
+    let (_, start) = zip32_end(data)
+    legacy[7] = 0
+    legacy[start + 9] = 0
+    legacy[30] = 0x82
+    legacy[start + 46] = 0x82
+    let raw = b"\x82.txt"
+    let utf8 = b"\xc3\xa9.txt"
+    let path = unicode_field(raw, utf8)
+    dir = result.unwrap(zip.directory(with_path(legacy, path), caps, 0))
+    check(zip.part(mut dir, raw) == Ok(fixture_text()), "retain central code page bytes")
+    check(zip.part(mut dir, utf8) == Error(Missing), "no alternate key")
+    Ok(())
+}

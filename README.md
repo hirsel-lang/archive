@@ -248,6 +248,23 @@ error its row names. The tally is 103 files:
 `go_tar_truncation` ports TestReadTruncation's 40 truncated streams. Hirsel
 must fail wherever Go fails, and read the same member count wherever it reads.
 
+## Release notes · unreleased
+
+Exhaustive matches on `limits.Error` need a new case, `NameConflict(Bytes)`.
+The bytes are the requested central header name. Selective reads refuse this
+member before delivering any data if its local and central names contradict
+one another or a different entry claims that name. Other members remain
+readable. Structural errors still refuse the entire directory. The full
+reader retains strict header agreement.
+
+Only central header bytes are lookup keys. A version 1 Unicode Path field
+(0x7075) with a matching name CRC and valid UTF-8 also makes a name claim.
+Ignore unknown versions and stale CRCs. ASCII and flagged UTF-8 names must
+agree with their Unicode spelling. An unflagged non-ASCII name has an
+unknown code page, so a different Unicode representation alone cannot
+contradict it. Matching Unicode spellings can reconcile different header
+encodings. A flag difference alone is harmless for the same valid name.
+
 ## Use and verification
 
 The package identity is `hirsel.ai/archive`. It depends only on the installed
