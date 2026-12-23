@@ -35,6 +35,17 @@ matches exact path bytes. Use `zip.part(mut dir, name)` for a verified body or
 the call succeeds because the final length and CRC can still fail. Save any
 application error outside the sink before returning an archive error to stop it.
 
+Only central header bytes are lookup keys. Reading a member returns
+`NameConflict(name)`, before any data is delivered, if its local and central
+names contradict one another or another entry claims its name. Other members
+stay readable, while structural errors refuse the whole directory. The full
+reader requires local and central headers to agree. A version 1 Unicode Path
+field (0x7075) with a matching name CRC and valid UTF-8 also claims a name;
+unknown versions and stale CRCs are ignored. ASCII and flagged UTF-8 names must
+agree with their Unicode spelling. An unflagged non-ASCII name has an unknown
+code page, so a different Unicode spelling alone does not contradict it. A
+differing UTF-8 flag alone is harmless for the same valid name.
+
 Each directory has one step budget for opening and all reads. `total_bytes`
 bounds both the sum of declared sizes and, independently, the sum reserved by
 reads. Repeated and aborted reads spend the full declared size each time.
@@ -247,23 +258,6 @@ error its row names. The tally is 103 files:
 
 `go_tar_truncation` ports TestReadTruncation's 40 truncated streams. Hirsel
 must fail wherever Go fails, and read the same member count wherever it reads.
-
-## Release notes · unreleased
-
-Exhaustive matches on `limits.Error` need a new case, `NameConflict(Bytes)`.
-The bytes are the requested central header name. Selective reads refuse this
-member before delivering any data if its local and central names contradict
-one another or a different entry claims that name. Other members remain
-readable. Structural errors still refuse the entire directory. The full
-reader retains strict header agreement.
-
-Only central header bytes are lookup keys. A version 1 Unicode Path field
-(0x7075) with a matching name CRC and valid UTF-8 also makes a name claim.
-Ignore unknown versions and stale CRCs. ASCII and flagged UTF-8 names must
-agree with their Unicode spelling. An unflagged non-ASCII name has an
-unknown code page, so a different Unicode representation alone cannot
-contradict it. Matching Unicode spellings can reconcile different header
-encodings. A flag difference alone is harmless for the same valid name.
 
 ## Use and verification
 
