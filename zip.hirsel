@@ -82,8 +82,9 @@ fn method_code(method: Method) -> u16 {
 }
 
 fn check_flags(flags: u16, method: Method) -> Result[(), limits.Error] {
-    // Deflate compression hints, descriptor bit, and UTF-8 names.
-    if (flags & 0xf7f1) != 0 || (method != Deflate && (flags & 6) != 0) {
+    // APPNOTE 4.4.4. Bits 1 and 2 have no compression meaning for Store.
+    // The local and central headers must still agree on both bits.
+    if (flags & 0xf7f1) != 0 || (method == Zstd && (flags & 6) != 0) {
         return Error(Unsupported)
     }
     Ok(())

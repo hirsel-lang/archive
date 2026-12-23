@@ -214,6 +214,14 @@ fn zip_part_edges() -> Result[(), ()] waits {
     broken = clone(data)
     list.set_word_le(mut broken, locator + 16, 2u32)
     refuses_directory(broken, caps, 0, Unsupported)
+    let mut hints = written_zip(false)
+    let (_, central) = zip32_end(hints)
+    let offset: u32 = list.word_le(hints, central + 42)
+    hints[central + 8] |= 6
+    refuses_directory(hints, caps, 0, Invalid)
+    hints[int.widen(offset) + 6] |= 6
+    let mut hinted = result.unwrap(zip.directory(take hints, caps, 0))
+    check(zip.part(mut hinted, b"a.txt") == Ok(fixture_text()), "stored compression hints")
     // Only the declaration changes. Reject before asking for the body.
     let mut high = python_zip()
     let (_, first) = zip32_end(high)
