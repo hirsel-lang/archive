@@ -22,6 +22,23 @@ directory omits and bytes after the end record are `Invalid`, and intersecting
 records are `Overlap`. A ZIP64 locator signature directly before the end record
 always selects the ZIP64 directory, even when it is the tail of an entry comment.
 
+For selective reads, `zip.directory(take input, caps, depth)` binds the validated
+index to the supplied bytes. Start at depth zero and increment it for each
+nested archive. Opening checks declared sizes and ratios without decompressing
+members. It rejects links, duplicate paths (including a file and directory of
+the same name) and files used as parent directories.
+
+`zip.members(dir)` lists metadata in physical order. `zip.lookup(dir, name)`
+matches exact path bytes. Use `zip.part(mut dir, name)` for a verified body or
+`zip.stream_part(mut dir, name, sink)` for chunks. Unknown names return
+`Missing` on read and folders return `Invalid`. Keep sink results private until
+the call succeeds because the final length and CRC can still fail. Save any
+application error outside the sink before returning an archive error to stop it.
+
+Each directory has one step budget for opening and all reads. `total_bytes`
+bounds both the sum of declared sizes and, independently, the sum reserved by
+reads. Repeated and aborted reads spend the full declared size each time.
+
 `zip.read_local` reads local records from a forward-only source without a
 directory. **It cannot notice missing entries:** a stream cut between two
 records reads as complete. Use it only for a ZIP that never had a directory, or

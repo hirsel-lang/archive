@@ -297,13 +297,12 @@ fn no_unlisted_record(
     Ok(())
 }
 
-fn read_directory(
+fn validate_directory(
     dir: DirectoryInfo,
     caps: limits.Limits,
     mut budget: limits.Budget,
     source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
-    receive: scoped fn(Event) -> Result[(), limits.Error] waits,
-) -> Result[(), limits.Error] waits {
+) -> Result[(List[Record], List[Location]), limits.Error] waits {
     if dir.count > caps.entries {
         return Error(CountLimit)
     }
@@ -337,10 +336,7 @@ fn read_directory(
         list.push(mut locations, span)
     }
     no_unlisted_record(previous, dir.offset, mut budget, source)?
-    for i in 0u64 .. dir.count {
-        read_entry(records[i], locations[i].body, caps, mut budget, source, receive)?
-    }
-    Ok(())
+    Ok((take records, take locations))
 }
 
 type Decoded {
@@ -477,6 +473,10 @@ fn transfer(
     Ok(())
 }
 
+fn member(rec: Record) -> Member {
+    Member(name: clone(rec.name), kind: rec.kind, method: rec.method, size: rec.numbers.size)
+}
+
 fn read_entry(
     rec: Record,
     at: u64,
@@ -485,12 +485,7 @@ fn read_entry(
     source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
     receive: scoped fn(Event) -> Result[(), limits.Error] waits,
 ) -> Result[(), limits.Error] waits {
-    let item = Member(
-        name: clone(rec.name),
-        kind: rec.kind,
-        method: rec.method,
-        size: rec.numbers.size,
-    )
+    let item = member(rec)
     if rec.kind == SymbolicLink {
         let mut target: Bytes = list.with_capacity(rec.numbers.size)
         transfer(
@@ -695,7 +690,11 @@ pub fn read(
 ) -> Result[(), limits.Error] waits {
     let mut budget = limits.new_budget(caps, size, depth)?
     let dir = directory_info(size, mut budget, source)?
-    read_directory(dir, caps, mut budget, source, receive)
+    let (records, locations) = validate_directory(dir, caps, mut budget, source)?
+    for i in 0u64 .. dir.count {
+        read_entry(records[i], locations[i].body, caps, mut budget, source, receive)?
+    }
+    Ok(())
 }
 
 /// Read a directory-free stream with forward-only source requests. A stream

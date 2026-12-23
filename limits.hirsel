@@ -3,6 +3,7 @@
 pub type Error: key =
     Truncated
     | Invalid
+    | Missing
     | Unsupported
     | UnsafePath
     | UnsafeLink

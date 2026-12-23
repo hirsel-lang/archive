@@ -1,0 +1,139 @@
+/// The independent fixture contains Store, Deflate and Zstd in that order.
+/// Read out of order and compare every byte with the fixture inputs.
+@test
+fn zip_selected_bodies() -> Result[(), ()] waits {
+    let mut dir = result.unwrap(zip.directory(python_zip(), limits.defaults(), 0))
+    let entries = zip.members(dir)
+    check(list.len(entries) == 3 && entries[1].name == b"compressed.bin", "physical order")
+    let last = option.unwrap(zip.lookup(dir, b"z.txt"))
+    check(last.method == Zstd && last.size == list.len(fixture_text()), "Zstd metadata")
+    check(zip.part(mut dir, b"z.txt") == Ok(fixture_text()), "late Zstd")
+    check(zip.part(mut dir, b"a.txt") == Ok(fixture_text()), "early Store")
+    let mut received: Bytes = list.new()
+    result
+        .unwrap(zip.stream_part(
+        mut dir,
+        b"compressed.bin",
+        scoped fn(chunk: Bytes) -> Result[(), limits.Error] {
+            list.append(mut received, chunk)
+            Ok(())
+        },
+    ))
+    check(list.len(received) == 38400, "Deflate length")
+    for i in 0u64 .. list.len(received) {
+        check(received[i] == int.narrow(i % 256), "Deflate byte")
+    }
+    check(zip.part(mut dir, b"./a.txt") == Error(Missing), "exact lookup")
+    let mut wide = result.unwrap(zip.directory(written_zip(true), limits.defaults(), 0))
+    check(zip.part(mut wide, b"d.txt") == Ok(fixture_text()), "ZIP64 offsets")
+    Ok(())
+}
+
+/// Corrupt the expected CRC in both headers to preserve structural validity.
+/// A scan fails, but another entry must still be readable independently.
+@test
+fn zip_selective_integrity() -> Result[(), ()] waits {
+    let whole = written_zip(false)
+    let (_, start) = zip32_end(whole)
+    let names: List[Bytes] = [b"a.txt", b"d.txt", b"z.txt"]
+    let mut at = start
+    for i in 0u64 .. list.len(names) {
+        let local: u32 = list.word_le(whole, at + 42)
+        let mut bad = clone(whole)
+        bad[at + 16] ^= 1
+        bad[int.widen(local) + 14] ^= 1
+        check(zip_result(bad, limits.defaults(), 0) == Error(Checksum), "bulk CRC")
+        let mut dir = result.unwrap(zip.directory(take bad, limits.defaults(), 0))
+        check(zip.part(mut dir, names[(i + 1) % 3]) == Ok(fixture_text()), "skip corrupt body")
+        check(zip.part(mut dir, names[i]) == Error(Checksum), "selected CRC")
+        if i != 0 {
+            let mut short = clone(whole)
+            list.set_word_le(mut short, at + 24, 1u32)
+            list.set_word_le(mut short, int.widen(local) + 22, 1u32)
+            let mut limited = result.unwrap(zip.directory(take short, limits.defaults(), 0))
+            check(zip.part(mut limited, names[i]) == Error(Invalid), "false expanded size")
+        }
+        at += central_width(whole, at)
+    }
+    Ok(())
+}
+
+fn refuses_directory(input: Bytes, caps: limits.Limits, depth: u64, why: limits.Error) waits {
+    match zip.directory(clone(input), caps, depth) {
+        Ok(_) => fail("accepted invalid directory"),
+        Error(reason) => check(reason == why, "wrong directory refusal"),
+    }
+}
+
+@test
+fn zip_part_budget() -> Result[(), ()] waits {
+    let whole = written_zip(false)
+    let mut caps = limits.defaults()
+    refuses_directory(whole, caps, caps.depth, DepthLimit)
+    caps.total_bytes = 3 * list.len(fixture_text()) - 1
+    refuses_directory(whole, caps, 0, TotalLimit)
+    caps.total_bytes += 1
+    let mut dir = result.unwrap(zip.directory(clone(whole), caps, 0))
+    let aborted = zip.stream_part(
+        mut dir,
+        b"d.txt",
+        scoped fn(chunk: Bytes) -> Result[(), limits.Error] {
+            Error(Invalid)
+        },
+    )
+    check(aborted == Error(Invalid), "sink cancellation")
+    for _ in 0u64 .. 2 {
+        check(zip.part(mut dir, b"a.txt") == Ok(fixture_text()), "read within allowance")
+    }
+    check(zip.part(mut dir, b"a.txt") == Error(TotalLimit), "abort and repeats cost bytes")
+    caps = limits.defaults()
+    caps.ratio = 1
+    refuses_directory(python_zip(), caps, 0, RatioLimit)
+    caps = limits.defaults()
+    caps.steps = 0
+    refuses_directory(whole, caps, 0, StepLimit)
+    Ok(())
+}
+
+fn pair_zip(first: Bytes, second: Bytes) -> Bytes waits {
+    let inputs: List[
+        zip.Input,
+    ] = [
+        zip.Input(name: clone(first), method: Store, body: b""),
+        zip.Input(name: clone(second), method: Store, body: b""),
+    ]
+    let mut buffer: Bytes = list.new()
+    let _ = result
+        .unwrap(zip.write(
+        inputs,
+        limits.defaults(),
+        false,
+        scoped fn(chunk: Bytes) -> Result[(), limits.Error] {
+            list.append(mut buffer, chunk)
+            Ok(())
+        },
+    ))
+    take buffer
+}
+
+@test
+fn zip_part_conflicts() -> Result[(), ()] waits {
+    let caps = limits.defaults()
+    refuses_directory(pair_zip(b"a", b"a"), caps, 0, Overlap)
+    refuses_directory(pair_zip(b"a/", b"a"), caps, 0, Overlap)
+    refuses_directory(pair_zip(b"a", b"a/b"), caps, 0, UnsafePath)
+    let mut valid = result.unwrap(zip.directory(pair_zip(b"a/b", b"a/"), caps, 0))
+    check(zip.part(mut valid, b"a/") == Error(Invalid), "no folder bodies")
+    check(zip.part(mut valid, b"a/b") == Ok(b""), "regular empty file")
+    let mut overlap = written_zip(false)
+    let (_, start) = zip32_end(overlap)
+    let next = start + central_width(overlap, start)
+    list.set_word_le(mut overlap, next + 42, 0u32)
+    refuses_directory(overlap, caps, 0, Overlap)
+    let mut link = written_zip(false)
+    link[start + 5] = 3
+    list.set_word_le(mut link, start + 38, 0xa0000000u32)
+    refuses_directory(link, caps, 0, UnsafeLink)
+    refuses_directory(list.slice(link, 0, list.len(link) - 1), caps, 0, Truncated)
+    Ok(())
+}

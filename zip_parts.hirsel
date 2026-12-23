@@ -1,0 +1,143 @@
+/// Validated index bound to one immutable archive. Reads spend the same
+/// step budget as validation and a separate allowance for actual expansion.
+pub opaque type Directory {
+    input: Bytes,
+    caps: limits.Limits,
+    records: List[Record],
+    locations: List[Location],
+    names: Map[Bytes, u64],
+    budget: limits.Budget,
+    remaining: u64,
+}
+
+fn index_parts(
+    records: List[Record],
+    caps: limits.Limits,
+) -> Result[Map[Bytes, u64], limits.Error] {
+    let mut paths = safe_extract
+        .new(safe_extract.ExtractLimits(
+        entries: caps.entries,
+        total_bytes: caps.total_bytes,
+        ratio: caps.ratio,
+        depth: caps.depth,
+    ))
+    let mut names: Map[Bytes, u64] = map.new()
+    for i in 0u64 .. list.len(records) {
+        let rec = records[i]
+        let kind: safe_extract.EntryKind = match rec.kind {
+            Regular => File,
+            Folder => Directory,
+            SymbolicLink => return Error(UnsafeLink),
+        }
+        let _ = safe_extract.entry(
+            mut paths,
+            rec.name,
+            kind,
+            b"",
+            rec.numbers.size,
+            rec.numbers.packed,
+        )?
+        map.insert(mut names, clone(rec.name), i)
+    }
+    Ok(take names)
+}
+
+/// Validate all declarations, local spans and names without inflating bodies.
+/// Pass zero for the outermost archive and increase depth for nested inputs.
+pub fn directory(
+    take input: Bytes,
+    caps: limits.Limits,
+    depth: u64,
+) -> Result[Directory, limits.Error] waits {
+    let size = list.len(input)
+    let mut budget = limits.new_budget(caps, size, depth)?
+    let source = scoped fn(at: u64, n: u64) -> Result[Bytes, limits.Error] {
+        Ok(clone(list.slice(input, at, at + n)))
+    }
+    let info = directory_info(size, mut budget, source)?
+    let (take records, take locations) = validate_directory(info, caps, mut budget, source)?
+    let names = index_parts(records, caps)?
+    Ok(Directory(
+        input: take input,
+        caps: caps,
+        records: take records,
+        locations: take locations,
+        names: take names,
+        budget: take budget,
+        remaining: caps.total_bytes,
+    ))
+}
+
+/// Metadata in physical order, including folders.
+pub fn members(dir: Directory) -> List[Member] {
+    let mut items: List[Member] = list.with_capacity(list.len(dir.records))
+    for rec in dir.records {
+        list.push(mut items, member(rec))
+    }
+    take items
+}
+
+pub fn lookup(dir: Directory, name: Bytes) -> Option[Member] {
+    let Some(i) = map.get(dir.names, name) else {
+        return None()
+    }
+    Some(member(dir.records[i]))
+}
+
+/// Do not publish facts from this member until stream_part returns Ok.
+/// Late size or CRC errors invalidate every chunk. Keep a caller error
+/// such as an XML failure outside the sink and return an archive error
+/// to abort. A failed or aborted read still spends its reservation.
+pub fn stream_part(
+    mut dir: Directory,
+    name: Bytes,
+    sink: scoped fn(Bytes) -> Result[(), limits.Error] waits,
+) -> Result[(), limits.Error] waits {
+    limits.step(mut dir.budget)?
+    let Some(i) = map.get(dir.names, name) else {
+        return Error(Missing)
+    }
+    let rec = dir.records[i]
+    if rec.kind != Regular {
+        return Error(Invalid)
+    }
+    if rec.numbers.size > dir.remaining {
+        return Error(TotalLimit)
+    }
+    dir.remaining -= rec.numbers.size
+    transfer_part(rec, dir.locations[i].body, dir.caps, dir.input, mut dir.budget, sink)
+}
+
+fn transfer_part(
+    rec: Record,
+    body: u64,
+    caps: limits.Limits,
+    input: Bytes,
+    mut budget: limits.Budget,
+    sink: scoped fn(Bytes) -> Result[(), limits.Error] waits,
+) -> Result[(), limits.Error] waits {
+    transfer(
+        rec,
+        body,
+        caps,
+        mut budget,
+        scoped fn(at: u64, n: u64) -> Result[Bytes, limits.Error] {
+            Ok(clone(list.slice(input, at, at + n)))
+        },
+        sink,
+    )
+}
+
+/// Return a complete member only after its size and checksum agree.
+pub fn part(mut dir: Directory, name: Bytes) -> Result[Bytes, limits.Error] waits {
+    let mut body: Bytes = list.new()
+    stream_part(
+        mut dir,
+        name,
+        scoped fn(chunk: Bytes) -> Result[(), limits.Error] {
+            list.append(mut body, chunk)
+            Ok(())
+        },
+    )?
+    Ok(take body)
+}
