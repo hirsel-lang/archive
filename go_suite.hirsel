@@ -213,7 +213,7 @@ fn tar_rows() -> List[Row] {
         row(
             "tar/pax.tar",
             Reads([
-                reg(take pax_long, 7, 1350244992, 23960108, AnyBody),
+                reg(pax_long, 7, 1350244992, 23960108, AnyBody),
                 sym(b"a/b", counted(100), 1350266320, 910238425),
             ]),
         ),
@@ -226,7 +226,7 @@ fn tar_rows() -> List[Row] {
         row("tar/trailing-slash.tar", Reads([dir(repeat(b"123456789/", 30), 0)])),
         row("tar/ustar-file-devs.tar", Reads([reg(b"file", 0, 0, 0, Text(b""))])),
         row("tar/ustar-file-reg.tar", Unterminated([reg(b"foo", 684, 1442282516, 0, AnyBody)])),
-        row("tar/ustar.tar", Reads([reg(take ustar_long, 6, 1360135598, 0, Text(b"hello\n"))])),
+        row("tar/ustar.tar", Reads([reg(ustar_long, 6, 1360135598, 0, Text(b"hello\n"))])),
         // Pre-POSIX V7 header without the ustar magic.
         row("tar/v7.tar", Refused(Unsupported)),
         // Only the pax headers of a 16 GiB member are kept.
@@ -308,7 +308,7 @@ fn zip_rows() -> List[Row] {
         row("zip/utf8-infozip.zip", Reads([zreg(clone(world), b"")])),
         row("zip/utf8-osx.zip", Reads([zreg(clone(world), b"")])),
         row("zip/utf8-winrar.zip", Reads([zreg(clone(world), b"")])),
-        row("zip/utf8-winzip.zip", Reads([zreg(take world, b"")])),
+        row("zip/utf8-winzip.zip", Reads([zreg(world, b"")])),
         row("zip/winxp.zip", Reads(take crlf)),
         row("zip/zip64-2.zip", Reads([zreg(b"README", b"This small file is in ZIP64 format.\n")])),
         row("zip/zip64.zip", Reads([zreg(b"README", b"This small file is in ZIP64 format.\n")])),
