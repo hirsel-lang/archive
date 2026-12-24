@@ -285,15 +285,13 @@ in-memory reader with both widths, every proper prefix, inconsistent
 The `bench` program reads an archive on stdin and writes the complete
 requested body on stdout. Compare `part` with `scan` on archives with a
 unique regular member of that name. Each mode allows 10,000 entries
-and uses the other default limits. In a fresh workspace containing this
-checkout as `archive`, run
+and uses the other default limits. From the
+repository root, run
 
 ```sh
-echo 'pkg_v1.Workspace(members: ["archive", "archive/bench"])' > hirsel.hdata
-hirsel lock .
-hirsel build archive/bench --release --frozen -o reader
-./reader part shared.xml < input.zip > selected
-./reader scan shared.xml < input.zip > scanned
+hirsel build bench --release --frozen -o bench/run
+bench/run part shared.xml < input.zip > selected
+bench/run scan shared.xml < input.zip > scanned
 cmp selected scanned
 ```
 
