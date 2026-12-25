@@ -369,12 +369,9 @@ fn zip_zstd_writer_limits() -> Result[(), ()] waits {
 fn zip_zstd_repeated_members() -> Result[(), ()] waits {
     // Two copies span a block boundary. Keep the ratio under the normal ZIP limit.
     let mut body: Bytes = list.with_capacity(131074)
-    let mut x = 1u32
+    let mut rng = std.rand.new(1, 1)
     for _ in 0u64 .. 65537 {
-        x ^= x << 13
-        x ^= x >> 17
-        x ^= x << 5
-        list.push(mut body, int.narrow(x & 255))
+        list.push(mut body, int.narrow(std.rand.next(mut rng) & 255))
     }
     let first_half = clone(body)
     list.append(mut body, first_half)
