@@ -18,13 +18,12 @@ pub fn file(take name: Bytes, size: u64, mtime: Time) -> Member {
 }
 
 fn put_octal(mut block: Bytes, at: u64, width: u64, value: u64) {
-    let mut digits: Inline[u8, 64] = [0; 64]
-    let start = int.radix_digits(value, 8, mut digits)
-    let stop = at + width - 1
-    let first = stop - (64 - start)
-    list.fill_slice(mut block, at, first - at, b'0')
-    for i in start .. 64 {
-        block[first + i - start] = digits[i]
+    let mut rest = value
+    let mut i = at + width - 1
+    while i > at {
+        i -= 1
+        block[i] = b'0' + int.narrow(rest & 7)
+        rest >>= 3
     }
 }
 
@@ -57,35 +56,33 @@ fn make_header(
     take block
 }
 
-fn pax_record(mut out: Bytes, key: Bytes, data: Bytes) {
-    let base = list.len(key) + list.len(data) + 3
+fn pax_header(mut out: Bytes, key: Bytes, size: u64) {
+    let base = list.len(key) + size + 3
     let mut width = 1u64
     let mut power = 10u64
     while base + width >= power {
         width += 1
         power *= 10
     }
-    let mut len = string.new()
-    string.push(mut len, "\(base + width)")
-    list.append(mut out, string.as_bytes(len))
+    let mut digits: Inline[u8, 64] = [0; 64]
+    let start = int.radix_digits(base + width, 10, mut digits)
+    for i in start .. 64 {
+        list.push(mut out, digits[i])
+    }
     list.push(mut out, 32)
     list.append(mut out, key)
     list.push(mut out, 61)
+}
+
+fn pax_record(mut out: Bytes, key: Bytes, data: Bytes) {
+    pax_header(mut out, key, list.len(data))
     list.append(mut out, data)
     list.push(mut out, 10)
 }
 
-fn decimal_bytes(n: u64) -> Bytes {
-    let mut s = string.new()
-    string.push(mut s, "\(n)")
-    string.into_bytes(take s)
-}
-
-fn time_bytes(time: Time) -> Bytes {
-    let mut s = string.new()
+fn pax_time_record(mut out: Bytes, time: Time) {
     let mut nanos = time.nanos
     let whole: u64 = if time.seconds < 0 {
-        string.push_char(mut s, '-')
         let magnitude: u64 = int.narrow(-(time.seconds + 1))
         if nanos == 0 {
             magnitude + 1
@@ -96,20 +93,42 @@ fn time_bytes(time: Time) -> Bytes {
     } else {
         int.narrow(time.seconds)
     }
-    string.push(mut s, "\(whole)")
+    pax_number(mut out, b"mtime", time.seconds < 0, whole, nanos)
+}
+
+fn pax_number(mut out: Bytes, key: Bytes, negative: bool, whole: u64, fraction: u32) {
+    let mut digits: Inline[u8, 64] = [0; 64]
+    let start = int.radix_digits(whole, 10, mut digits)
+    let mut nanos = fraction
+    let mut width = 64 - start
+    if negative {
+        width += 1
+    }
     if nanos != 0 {
-        string.push_char(mut s, '.')
+        width += 10
+        let mut tail = nanos
+        while tail % 10 == 0 {
+            tail /= 10
+            width -= 1
+        }
+    }
+    pax_header(mut out, key, width)
+    if negative {
+        list.push(mut out, b'-')
+    }
+    for i in start .. 64 {
+        list.push(mut out, digits[i])
+    }
+    if nanos != 0 {
+        list.push(mut out, b'.')
         let mut scale = 100000000u32
         while nanos != 0 {
-            let digit: u32 = 48 + nanos / scale
-            if let Some(ch) = char.from_u32(digit) {
-                string.push_char(mut s, ch)
-            }
+            list.push(mut out, b'0' + int.narrow(nanos / scale))
             nanos %= scale
             scale /= 10
         }
     }
-    string.into_bytes(take s)
+    list.push(mut out, 10)
 }
 
 fn ustar_split(name: Bytes) -> Option[u64] {
@@ -197,7 +216,7 @@ fn write_headers(
         clone(m.link_name)
     }
     let size: u64 = if m.size > OCTAL_11 {
-        pax_record(mut pax, b"size", decimal_bytes(m.size))
+        pax_number(mut pax, b"size", false, m.size, 0)
         0
     } else {
         m.size
@@ -205,7 +224,7 @@ fn write_headers(
     let seconds: u64 = if m.mtime.seconds < 0
         || m.mtime.seconds > 0x1ffffffff
         || m.mtime.nanos != 0 {
-        pax_record(mut pax, b"mtime", time_bytes(m.mtime))
+        pax_time_record(mut pax, m.mtime)
         0
     } else {
         int.narrow(m.mtime.seconds)

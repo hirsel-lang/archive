@@ -41,15 +41,19 @@ fn zeros(data: Bytes) -> bool {
     )
 }
 
-fn field(block: Bytes, start: u64, width: u64) -> Result[Bytes, limits.Error] {
+fn field_end(block: Bytes, start: u64, width: u64) -> Result[u64, limits.Error] {
     let end = start + width
     let Some(stop) = list.find_byte(block, start, end, 0) else {
-        return Ok(clone(list.slice(block, start, end)))
+        return Ok(end)
     }
     if !zeros(list.slice(block, stop, end)) {
         return Error(Invalid)
     }
-    Ok(clone(list.slice(block, start, stop)))
+    Ok(stop)
+}
+
+fn field(block: Bytes, start: u64, width: u64) -> Result[Bytes, limits.Error] {
+    Ok(clone(list.slice(block, start, field_end(block, start, width)?)))
 }
 
 fn octal(block: Bytes, start: u64, width: u64) -> Result[u64, limits.Error] {
@@ -254,11 +258,14 @@ fn preferred_bytes(
 }
 
 fn member(block: Bytes, pax: Pax, global: Pax, max_depth: u64) -> Result[Member, limits.Error] {
-    let mut name = field(block, 345, 155)?
-    if list.len(name) != 0 {
-        list.push(mut name, 47)
+    let prefix = field_end(block, 345, 155)? - 345
+    let end = field_end(block, 0, 100)?
+    let mut name: Bytes = list.with_capacity(prefix + end + 1)
+    if prefix != 0 {
+        list.append(mut name, list.slice(block, 345, 345 + prefix))
+        list.push(mut name, b'/')
     }
-    list.append(mut name, field(block, 0, 100)?)
+    list.append(mut name, list.slice(block, 0, end))
     let actual = preferred_bytes(pax.path, global.path, take name)
     limits.path(actual, max_depth)?
     let size = preferred(pax.size, global.size, octal(block, 124, 12)?)

@@ -29,6 +29,7 @@ pkg_v1.Workspace(
                 ("go_suite.hirsel", "conformance"),
                 ("go_vectors.hirsel", "conformance"),
                 ("interop.hirsel", "conformance"),
+                ("pax_laws.hirsel", "tar"),
                 ("parts_laws.hirsel", "conformance"),
                 ("xz_vectors.hirsel", "conformance"),
             ],

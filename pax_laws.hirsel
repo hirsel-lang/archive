@@ -1,0 +1,20 @@
+@test
+fn pax_digit_boundaries() -> Result[(), ()] {
+    for power in [10u64, 100u64, 1000u64, 10000u64, 100000u64] {
+        let digits = string.byte_len("\(power - 1)")
+        for n in power - digits - 6 .. power - digits {
+            let value: Bytes = list.filled(n, b'x')
+            let mut record: Bytes = list.new()
+            pax_record(mut record, b"k", value)
+            let prefix = "\(list.len(record)) k="
+            let width = string.byte_len(prefix)
+            if list.slice(record, 0, width) != string.as_bytes(prefix)
+                || list.slice(record, width, width + n) != value
+                || list.len(record) != width + n + 1
+                || record[width + n] != 10 {
+                fail("PAX length mismatch")
+            }
+        }
+    }
+    Ok(())
+}

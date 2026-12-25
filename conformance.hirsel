@@ -426,3 +426,26 @@ fn zip_zstd_repeated_members() -> Result[(), ()] waits {
     )
     Ok(())
 }
+
+@test
+fn crc64_slices() -> Result[(), ()] {
+    let mut input: Bytes = list.new()
+    for i in 0u64 .. 139 {
+        list.push(mut input, int.narrow((i * 197 + i * i) & 255))
+    }
+    for offset in 0u64 .. 8 {
+        let mut crc = 0xffffffffffffffffu64
+        for n in 0u64 .. 132 {
+            check(xz.crc64(list.slice(input, offset, offset + n)) == ~crc, "CRC-64 slice")
+            crc ^= int.widen(input[offset + n])
+            for _ in 0u64 .. 8 {
+                crc = if (crc & 1) == 0 {
+                    crc >> 1
+                } else {
+                    (crc >> 1) ^ 0xc96c5795d7870f42
+                }
+            }
+        }
+    }
+    Ok(())
+}

@@ -35,8 +35,8 @@ pub fn decode_vli(data: Bytes, mut at: u64) -> Result[u64, limits.Error] {
     Error(Invalid)
 }
 
-fn crc_table() -> Inline[u64, 256] noalloc {
-    let mut table: Inline[u64, 256] = [0; 256]
+fn crc_table() -> Inline[u64, 2048] noalloc {
+    let mut table: Inline[u64, 2048] = [0; 2048]
     for i in 0u64 .. 256 {
         let mut v = i
         for _ in 0u64 .. 8 {
@@ -48,16 +48,35 @@ fn crc_table() -> Inline[u64, 256] noalloc {
         }
         table[i] = v
     }
+    for i in 256u64 .. 2048 {
+        let v = table[i - 256]
+        table[i] = (v >> 8) ^ table[v & 255]
+    }
     table
 }
 
-const CRC64: Inline[u64, 256] = crc_table()
+const CRC64: Inline[u64, 2048] = crc_table()
 
 /// CRC-64/XZ, the reflected ECMA polynomial with all-ones initial and final XOR.
 pub fn crc64(data: Bytes) -> u64 {
     let mut crc = 0xffffffffffffffffu64
-    for byte in data {
-        let b: u64 = int.widen(byte)
+    let n = list.len(data)
+    let mut at = 0u64
+    while n - at >= 8 {
+        let word: u64 = list.word_le(data, at)
+        let v = crc ^ word
+        crc = CRC64[1792 + (v & 255)]
+            ^ CRC64[1536 + ((v >> 8) & 255)]
+            ^ CRC64[1280 + ((v >> 16) & 255)]
+            ^ CRC64[1024 + ((v >> 24) & 255)]
+            ^ CRC64[768 + ((v >> 32) & 255)]
+            ^ CRC64[512 + ((v >> 40) & 255)]
+            ^ CRC64[256 + ((v >> 48) & 255)]
+            ^ CRC64[v >> 56]
+        at += 8
+    }
+    for i in at .. n {
+        let b: u64 = int.widen(data[i])
         crc = (crc >> 8) ^ CRC64[(crc ^ b) & 255]
     }
     ~crc
