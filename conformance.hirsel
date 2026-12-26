@@ -488,3 +488,131 @@ fn crc64_slices() -> Result[(), ()] {
     }
     Ok(())
 }
+
+fn with_zip_comment(base: Bytes, comment: Bytes) -> Bytes {
+    let mut out = clone(base)
+    let clen = list.len(comment)
+    let n = list.len(out)
+    out[n - 2] = int.narrow(clen & 255)
+    out[n - 1] = int.narrow((clen >> 8) & 255)
+    list.append(mut out, comment)
+    take out
+}
+
+fn repeated_bytes(n: u64, pat: Bytes) -> Bytes {
+    let mut out: Bytes = list.with_capacity(n)
+    let plen = list.len(pat)
+    let mut i = 0u64
+    while i < n {
+        let take_n = order.min(plen, n - i)
+        list.append(mut out, list.slice(pat, 0, take_n))
+        i += take_n
+    }
+    take out
+}
+
+fn check_zip_eocd_ok(data: Bytes, expected_count: u64) waits {
+    let caps = limits.defaults()
+    let mut count = 0u64
+    let res = zip.read(
+        list.len(data),
+        caps,
+        0,
+        scoped fn(at: u64, n: u64) -> Result[Bytes, limits.Error] {
+            range(data, at, n)
+        },
+        scoped fn(event: zip.Event) -> Result[(), limits.Error] {
+            if let ZipEntry(_) = event {
+                count += 1
+            }
+            Ok(())
+        },
+    )
+    check(res == Ok(()) && count == expected_count, "ZIP EOCD valid read")
+    let dir = result.unwrap(zip.directory(clone(data), caps, 0))
+    check(list.len(zip.members(dir)) == expected_count, "ZIP EOCD directory")
+}
+
+fn check_zip_eocd_err(data: Bytes, want: limits.Error) waits {
+    let caps = limits.defaults()
+    let res = zip.read(
+        list.len(data),
+        caps,
+        0,
+        scoped fn(at: u64, n: u64) -> Result[Bytes, limits.Error] {
+            range(data, at, n)
+        },
+        scoped fn(_: zip.Event) -> Result[(), limits.Error] {
+            Ok(())
+        },
+    )
+    check(res == Error(clone(want)), "ZIP EOCD error read")
+    let dir_res = zip.directory(clone(data), caps, 0)
+    match dir_res {
+        Ok(_) => fail("expected ZIP EOCD directory error"),
+        Error(e) => check(e == want, "ZIP EOCD error directory"),
+    }
+}
+
+@test
+fn zip_eocd_scan_edges() -> Result[(), ()] waits {
+    let mut empty: Bytes = list.new()
+    let _ = result.unwrap(write_zip(list.new(), limits.defaults(), false, mut empty))
+    let small = written_zip(false)
+    let wide = written_zip(true)
+    check_zip_eocd_ok(empty, 0)
+    check_zip_eocd_ok(small, 3)
+    check_zip_eocd_ok(wide, 3)
+    for clen in 0u64 .. 40 {
+        check_zip_eocd_ok(with_zip_comment(empty, repeated_bytes(clen, b"A")), 0)
+        check_zip_eocd_ok(with_zip_comment(empty, repeated_bytes(clen, b"P")), 0)
+        check_zip_eocd_ok(with_zip_comment(empty, repeated_bytes(clen, b"\x06")), 0)
+        check_zip_eocd_ok(with_zip_comment(empty, repeated_bytes(clen, b"P\x06")), 0)
+        check_zip_eocd_ok(with_zip_comment(empty, repeated_bytes(clen, b"PK\x05\x06")), 0)
+    }
+    let long_lengths: List[u64] = [64, 128, 256, 1024, 65535]
+    for clen in long_lengths {
+        check_zip_eocd_ok(with_zip_comment(small, repeated_bytes(clen, b"x")), 3)
+        check_zip_eocd_ok(with_zip_comment(small, repeated_bytes(clen, b"P")), 3)
+        check_zip_eocd_ok(with_zip_comment(small, repeated_bytes(clen, b"\x06")), 3)
+        check_zip_eocd_ok(with_zip_comment(small, repeated_bytes(clen, b"P\x06")), 3)
+        check_zip_eocd_ok(with_zip_comment(small, repeated_bytes(clen, b"PK")), 3)
+        check_zip_eocd_ok(with_zip_comment(small, repeated_bytes(clen, b"PK\x05\x06")), 3)
+    }
+    check_zip_eocd_ok(with_zip_comment(wide, repeated_bytes(1024, b"P\x06")), 3)
+    check_zip_eocd_err(repeated_bytes(21, b"P"), Truncated)
+    check_zip_eocd_err(repeated_bytes(22, b"P"), Truncated)
+    check_zip_eocd_err(repeated_bytes(22, b"\x00"), Truncated)
+    check_zip_eocd_err(repeated_bytes(100, b"P"), Truncated)
+    check_zip_eocd_err(repeated_bytes(100, b"P\x06"), Truncated)
+    let mut bad_eocd: Bytes = list.with_capacity(22)
+    list.fill(mut bad_eocd, 22, 0)
+    bad_eocd[0] = 0x50
+    bad_eocd[1] = 0x4b
+    bad_eocd[2] = 0x05
+    bad_eocd[3] = 0x06
+    let pats: List[Bytes] = [b"A", b"P", b"\x06", b"P\x06", b"PK\x05\x06"]
+    for pat in pats {
+        for pos in 0u64 .. 8 {
+            let mut trailing_case = repeated_bytes(pos, b"X")
+            list.append(mut trailing_case, bad_eocd)
+            list.append(mut trailing_case, repeated_bytes(80, pat))
+            check_zip_eocd_err(trailing_case, Invalid)
+            let mut trunc_case = repeated_bytes(pos, b"X")
+            let mut wide_comment = clone(bad_eocd)
+            wide_comment[20] = 255
+            wide_comment[21] = 255
+            list.append(mut trunc_case, wide_comment)
+            list.append(mut trunc_case, repeated_bytes(80, pat))
+            check_zip_eocd_err(trunc_case, Truncated)
+        }
+    }
+    let mut pad_eocd = clone(empty)
+    pad_eocd[20] = 60
+    pad_eocd[21] = 0
+    list.append(mut pad_eocd, repeated_bytes(60, b"\x06"))
+    let mut shifted_valid = repeated_bytes(1, b"P")
+    list.append(mut shifted_valid, pad_eocd)
+    check_zip_eocd_err(shifted_valid, Invalid)
+    Ok(())
+}

@@ -15,39 +15,48 @@ fn directory_info(
     let width = order.min(size, 22 + MAX16)
     let start = size - width
     let tail = limits.fetch(mut budget, size, start, width, source)?
-    let mut i = width - 22
-    let mut trailing = false
-    while true {
-        let signature: u32 = list.word_le(tail, i)
-        if signature == END {
-            let comment = u16_at(tail, i + 20)
-            let rest = width - i - 22
-            if comment == rest {
+    let last = width - 22
+    let mut i = last
+    if list.word_le::[u32](tail, last) != END || list.word_le::[u16](tail, last + 20) != 0 {
+        if last == 0 {
+            return Error(Truncated)
+        }
+        let stop = int.saturating_sub(last, 32)
+        let mut trailing = false
+        while true {
+            if i <= stop {
+                if stop == 0 {
+                    return Error(
+                        if trailing {
+                            Invalid
+                        } else {
+                            Truncated
+                        },
+                    )
+                }
+                i = find_eocd_comment(tail, last, stop, trailing)?
                 break
             }
-            trailing = trailing || comment < rest
+            i -= 1
+            let signature: u32 = list.word_le(tail, i)
+            if signature == END {
+                let comment: u64 = int.widen(list.word_le::[u16](tail, i + 20))
+                let rest = last - i
+                if comment == rest {
+                    break
+                }
+                trailing = trailing || comment < rest
+            }
         }
-        if i == 0 {
-            return Error(
-                if trailing {
-                    Invalid
-                } else {
-                    Truncated
-                },
-            )
-        }
-        i -= 1
     }
     let eocd = start + i
-    let disk = u16_at(tail, i + 4)
-    let central_disk = u16_at(tail, i + 6)
-    if disk != 0 || central_disk != 0 {
+    if list.word_le::[u32](tail, i + 4) != 0 {
         return Error(Unsupported)
     }
-    let disk_count = u16_at(tail, i + 8)
-    let count = u16_at(tail, i + 10)
-    let length = u32_at(tail, i + 12)
-    let offset = u32_at(tail, i + 16)
+    let disk_count: u64 = int.widen(list.word_le::[u16](tail, i + 8))
+    let count: u64 = int.widen(list.word_le::[u16](tail, i + 10))
+    let length: u64 = int.widen(list.word_le::[u32](tail, i + 12))
+    let offset: u64 = int.widen(list.word_le::[u32](tail, i + 16))
     if eocd >= 20 {
         let locator = limits.fetch(mut budget, size, eocd - 20, 20, source)?
         let signature: u32 = list.word_le(locator, 0)
@@ -85,7 +94,7 @@ fn zip64_directory(
     mut budget: limits.Budget,
     source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
 ) -> Result[DirectoryInfo, limits.Error] waits {
-    if u32_at(locator, 4) != 0 || u32_at(locator, 16) != 1 {
+    if list.word_le::[u32](locator, 4) != 0 || list.word_le::[u32](locator, 16) != 1 {
         return Error(Unsupported)
     }
     let at: u64 = list.word_le(locator, 8)
@@ -95,7 +104,7 @@ fn zip64_directory(
     if signature != END64 || record_size != end - at - 12 {
         return Error(Invalid)
     }
-    if u32_at(record, 16) != 0 || u32_at(record, 20) != 0 {
+    if list.word_le::[u32](record, 16) != 0 || list.word_le::[u32](record, 20) != 0 {
         return Error(Unsupported)
     }
     let disk64: u64 = list.word_le(record, 24)
@@ -133,11 +142,11 @@ fn central(
         return Error(Invalid)
     }
     let flags: u16 = list.word_le(fixed, 8)
-    let method = method_from(u16_at(fixed, 10))?
+    let method = method_from(int.widen(list.word_le::[u16](fixed, 10)))?
     check_flags(flags, method)?
-    let name_width = u16_at(fixed, 28)
-    let extra_width = u16_at(fixed, 30)
-    let comment_width = u16_at(fixed, 32)
+    let name_width: u64 = int.widen(list.word_le::[u16](fixed, 28))
+    let extra_width: u64 = int.widen(list.word_le::[u16](fixed, 30))
+    let comment_width: u64 = int.widen(list.word_le::[u16](fixed, 32))
     let header_width = 46 + name_width + extra_width
     let mut fields: Bytes = list.new()
     let data = if header_width <= width {
@@ -154,10 +163,10 @@ fn central(
     let name: Bytes = clone(list.slice(data, 0, name_width))
     check_name(name, flags, caps)?
     let nums = Numbers(
-        size: u32_at(fixed, 24),
-        packed: u32_at(fixed, 20),
-        offset: u32_at(fixed, 42),
-        disk: u16_at(fixed, 34),
+        size: int.widen(list.word_le::[u32](fixed, 24)),
+        packed: int.widen(list.word_le::[u32](fixed, 20)),
+        offset: int.widen(list.word_le::[u32](fixed, 42)),
+        disk: int.widen(list.word_le::[u16](fixed, 34)),
     )
     let mut paths: List[Bytes] = list.new()
     let numbers = extra_fields(
@@ -167,7 +176,7 @@ fn central(
         list.slice(data, name_width, list.len(data)),
         mut budget,
     )?
-    let kind = entry_kind(name, fixed[5], u32_at(fixed, 38))?
+    let kind = entry_kind(name, fixed[5], int.widen(list.word_le::[u32](fixed, 38)))?
     let record = Record(
         paths: take paths,
         name: take name,
@@ -198,10 +207,10 @@ fn local(
         return Error(Invalid)
     }
     let flags: u16 = list.word_le(fixed, 6)
-    let method = method_from(u16_at(fixed, 8))?
+    let method = method_from(int.widen(list.word_le::[u16](fixed, 8)))?
     check_flags(flags, method)?
-    let name_width = u16_at(fixed, 26)
-    let extra_width = u16_at(fixed, 28)
+    let name_width: u64 = int.widen(list.word_le::[u16](fixed, 26))
+    let extra_width: u64 = int.widen(list.word_le::[u16](fixed, 28))
     let header_width = 30 + name_width + extra_width
     let mut fields: Bytes = list.new()
     let data = if header_width <= width {
@@ -213,7 +222,12 @@ fn local(
     }
     let name: Bytes = clone(list.slice(data, 0, name_width))
     check_name(name, flags, caps)?
-    let nums = Numbers(size: u32_at(fixed, 22), packed: u32_at(fixed, 18), offset: 0, disk: 0)
+    let nums = Numbers(
+        size: int.widen(list.word_le::[u32](fixed, 22)),
+        packed: int.widen(list.word_le::[u32](fixed, 18)),
+        offset: 0,
+        disk: 0,
+    )
     let mut paths: List[Bytes] = list.new()
     let numbers = extra_fields(
         name,
@@ -250,7 +264,8 @@ fn descriptor_matches(data: Bytes, at: u64, rec: Record, wide: bool) -> bool {
         let size: u64 = list.word_le(data, at + 12)
         return packed == rec.numbers.packed && size == rec.numbers.size
     }
-    u32_at(data, at + 4) == rec.numbers.packed && u32_at(data, at + 8) == rec.numbers.size
+    int.widen(list.word_le::[u32](data, at + 4)) == rec.numbers.packed
+        && int.widen(list.word_le::[u32](data, at + 8)) == rec.numbers.size
 }
 
 fn descriptor_end(
@@ -830,6 +845,9 @@ pub fn read(
     receive: scoped fn(Event) -> Result[(), limits.Error] waits,
 ) -> Result[(), limits.Error] waits {
     let mut budget = limits.new_budget(caps, size, depth)?
+    if size < 22 {
+        return Error(Truncated)
+    }
     let dir = directory_info(size, mut budget, source)?
     let (records, locations) = validate_directory(false, dir, caps, mut budget, source)?
     for i in 0u64 .. dir.count {
@@ -853,4 +871,211 @@ pub fn read_local(
 ) -> Result[(), limits.Error] waits {
     let mut budget = limits.new_budget(caps, size, depth)?
     read_local_members(size, caps, mut budget, source, receive)
+}
+
+fn find_eocd_comment(
+    tail: Bytes,
+    last: u64,
+    start: u64,
+    init_trailing: bool,
+) -> Result[u64, limits.Error] {
+    let mut search = start
+    let mut trailing = init_trailing
+    let low: u64 = 0x7f7f7f7f7f7f7f7f
+    let swar_stop = int.saturating_sub(search, 128)
+    let mut pk_hits = 0u64
+    while search >= 7 && search > swar_stop {
+        let j = search - 7
+        let w: u64 = list.word_le(tail, j)
+        let xp = w ^ 0x5050505050505050u64
+        let xk = w ^ 0x4b4b4b4b4b4b4b4bu64
+        let mp = ~(int.wrapping_add(xp & low, low) | xp) & 0x8080808080808080u64
+        let mk = ~(int.wrapping_add(xk & low, low) | xk) & 0x8080808080808080u64
+        let mpk = mp & (mk >> 8)
+        if mpk != 0 {
+            let k: u64 = (63 - int.widen(int.leading_zeros(mpk))) >> 3
+            let at = j + k
+            if list.word_le::[u32](tail, at) == END {
+                let comment: u64 = int.widen(list.word_le::[u16](tail, at + 20))
+                let rest = last - at
+                if comment == rest {
+                    return Ok(at)
+                }
+                trailing = trailing || comment < rest
+            }
+            if at < 4 {
+                return Error(
+                    if trailing {
+                        Invalid
+                    } else {
+                        Truncated
+                    },
+                )
+            }
+            search = at - 3
+            pk_hits += 1
+            if pk_hits >= 2 {
+                break
+            }
+        } else {
+            search = j
+            pk_hits = 0
+        }
+    }
+    while search >= 64 {
+        let Some(at) = list.rfind_byte(tail, 0, search, b'P') else {
+            return Error(
+                if trailing {
+                    Invalid
+                } else {
+                    Truncated
+                },
+            )
+        }
+        if list.word_le::[u32](tail, at) == END {
+            let comment: u64 = int.widen(list.word_le::[u16](tail, at + 20))
+            let rest = last - at
+            if comment == rest {
+                return Ok(at)
+            }
+            trailing = trailing || comment < rest
+        }
+        if at < 4 {
+            return Error(
+                if trailing {
+                    Invalid
+                } else {
+                    Truncated
+                },
+            )
+        }
+        let gap = search - at
+        search = at - 3
+        if gap <= 16 {
+            break
+        }
+    }
+    while search >= 64 {
+        let Some(hit) = list.rfind_byte(tail, 3, search + 3, 6) else {
+            return Error(
+                if trailing {
+                    Invalid
+                } else {
+                    Truncated
+                },
+            )
+        }
+        let at = hit - 3
+        let next = if list.word_le::[u32](tail, at) == END {
+            let comment: u64 = int.widen(list.word_le::[u16](tail, at + 20))
+            let rest = last - at
+            if comment == rest {
+                return Ok(at)
+            }
+            trailing = trailing || comment < rest
+            if at < 4 {
+                return Error(
+                    if trailing {
+                        Invalid
+                    } else {
+                        Truncated
+                    },
+                )
+            }
+            at - 3
+        } else {
+            if at == 0 {
+                return Error(
+                    if trailing {
+                        Invalid
+                    } else {
+                        Truncated
+                    },
+                )
+            }
+            at
+        }
+        let gap = search - at
+        search = next
+        if gap <= 16 {
+            break
+        }
+    }
+    while search >= 7 && pk_hits < 2 {
+        let j = search - 7
+        let w: u64 = list.word_le(tail, j)
+        let xp = w ^ 0x5050505050505050u64
+        let xk = w ^ 0x4b4b4b4b4b4b4b4bu64
+        let mp = ~(int.wrapping_add(xp & low, low) | xp) & 0x8080808080808080u64
+        let mk = ~(int.wrapping_add(xk & low, low) | xk) & 0x8080808080808080u64
+        let mpk = mp & (mk >> 8)
+        if mpk != 0 {
+            let k: u64 = (63 - int.widen(int.leading_zeros(mpk))) >> 3
+            let at = j + k
+            if list.word_le::[u32](tail, at) == END {
+                let comment: u64 = int.widen(list.word_le::[u16](tail, at + 20))
+                let rest = last - at
+                if comment == rest {
+                    return Ok(at)
+                }
+                trailing = trailing || comment < rest
+            }
+            if at < 4 {
+                return Error(
+                    if trailing {
+                        Invalid
+                    } else {
+                        Truncated
+                    },
+                )
+            }
+            search = at - 3
+            pk_hits += 1
+        } else {
+            search = j
+            pk_hits = 0
+        }
+    }
+    if search == 0 {
+        return Error(
+            if trailing {
+                Invalid
+            } else {
+                Truncated
+            },
+        )
+    }
+    let mut j = search - 1
+    while true {
+        if list.word_le::[u32](tail, j) == END {
+            let comment: u64 = int.widen(list.word_le::[u16](tail, j + 20))
+            let rest = last - j
+            if comment == rest {
+                return Ok(j)
+            }
+            trailing = trailing || comment < rest
+            if j < 4 {
+                return Error(
+                    if trailing {
+                        Invalid
+                    } else {
+                        Truncated
+                    },
+                )
+            }
+            j -= 4
+        } else {
+            if j == 0 {
+                return Error(
+                    if trailing {
+                        Invalid
+                    } else {
+                        Truncated
+                    },
+                )
+            }
+            j -= 1
+        }
+    }
+    Error(Truncated)
 }
