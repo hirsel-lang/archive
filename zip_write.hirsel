@@ -14,30 +14,25 @@ fn put_u32(mut out: Bytes, n: u64) {
     list.put_word_le(mut out, word)
 }
 
-fn zip64_sizes(nums: Numbers, entry64: bool, in_directory: bool) -> Bytes {
-    let mut extra: Bytes = list.new()
-    if entry64 {
-        put_u16(mut extra, 1)
-        put_u16(
-            mut extra,
-            if in_directory {
-                24
-            } else {
-                16
-            },
-        )
-        list.put_word_le(mut extra, nums.size)
-        list.put_word_le(mut extra, nums.packed)
-        if in_directory {
-            list.put_word_le(mut extra, nums.offset)
-        }
-    }
-    take extra
+const UTF8_FLAG: u16 = 0x800
+
+type WrittenEntry {
+    offset: u64,
+    packed: u64,
+    crc: u32,
+    folder: bool,
+    wide: bool,
 }
 
-fn file_header(rec: Record, entry64: bool, in_directory: bool) -> Bytes {
-    let extra = zip64_sizes(rec.numbers, entry64, in_directory)
-    let mut out: Bytes = list.with_capacity(46 + list.len(rec.name) + list.len(extra))
+fn file_header(mut out: Bytes, input: Input, rec: WrittenEntry, in_directory: bool) {
+    list.clear(mut out)
+    let extra: u16 = if !rec.wide {
+        0
+    } else if in_directory {
+        28
+    } else {
+        20
+    }
     list.put_word_le(
         mut out,
         if in_directory {
@@ -49,42 +44,42 @@ fn file_header(rec: Record, entry64: bool, in_directory: bool) -> Bytes {
     if in_directory {
         list.put_word_le(mut out, 0x033fu16)
     }
-    let version: u16 = if rec.method == Zstd {
+    let version: u16 = if input.method == Zstd {
         63
-    } else if entry64 {
+    } else if rec.wide {
         45
     } else {
         20
     }
     list.put_word_le(mut out, version)
-    list.put_word_le(mut out, rec.flags)
-    list.put_word_le(mut out, method_code(rec.method))
+    list.put_word_le(mut out, UTF8_FLAG)
+    list.put_word_le(mut out, method_code(input.method))
     list.put_word_le(mut out, 0u16)
     list.put_word_le(mut out, 33u16)
     list.put_word_le(mut out, rec.crc)
     put_u32(
         mut out,
-        if entry64 {
+        if rec.wide {
             MAX32
         } else {
-            rec.numbers.packed
+            rec.packed
         },
     )
     put_u32(
         mut out,
-        if entry64 {
+        if rec.wide {
             MAX32
         } else {
-            rec.numbers.size
+            list.len(input.body)
         },
     )
-    put_u16(mut out, list.len(rec.name))
-    put_u16(mut out, list.len(extra))
+    put_u16(mut out, list.len(input.name))
+    list.put_word_le(mut out, extra)
     if in_directory {
         list.put_word_le(mut out, 0u16)
         list.put_word_le(mut out, 0u16)
         list.put_word_le(mut out, 0u16)
-        let attrs: u32 = if rec.kind == Folder {
+        let attrs: u32 = if rec.folder {
             0x41ed0010
         } else {
             0x81a40000
@@ -92,20 +87,27 @@ fn file_header(rec: Record, entry64: bool, in_directory: bool) -> Bytes {
         list.put_word_le(mut out, attrs)
         put_u32(
             mut out,
-            if entry64 {
+            if rec.wide {
                 MAX32
             } else {
-                rec.numbers.offset
+                rec.offset
             },
         )
     }
-    list.append(mut out, rec.name)
-    list.append(mut out, extra)
-    take out
+    list.append(mut out, input.name)
+    if rec.wide {
+        list.put_word_le(mut out, 1u16)
+        list.put_word_le(mut out, extra - 4)
+        list.put_word_le(mut out, list.len(input.body))
+        list.put_word_le(mut out, rec.packed)
+        if in_directory {
+            list.put_word_le(mut out, rec.offset)
+        }
+    }
 }
 
-fn end_records(count: u64, start: u64, end: u64, wide: bool) -> Bytes {
-    let mut out: Bytes = list.with_capacity(98)
+fn end_records(mut out: Bytes, count: u64, start: u64, end: u64, wide: bool) {
+    list.clear(mut out)
     let length = end - start
     if wide {
         list.put_word_le(mut out, END64)
@@ -159,7 +161,6 @@ fn end_records(count: u64, start: u64, end: u64, wide: bool) -> Bytes {
         },
     )
     list.put_word_le(mut out, 0u16)
-    take out
 }
 
 const ZSTD_WINDOW_LOG: u8 = 17
@@ -196,7 +197,8 @@ fn write_files(
     if count > caps.entries {
         return Error(CountLimit)
     }
-    let mut records: List[Record] = list.with_capacity(count)
+    let mut records: List[WrittenEntry] = list.with_capacity(count)
+    let mut header: Bytes = list.with_capacity(98)
     let mut written = 0u64
     let mut encoder: Option[std.zstd.Encoder] = None
     let mut data: Bytes = list.new()
@@ -204,15 +206,10 @@ fn write_files(
         if list.len(input.name) > MAX16 {
             return Error(EntryLimit)
         }
-        let flags = 0x800u16
-        check_name(input.name, flags, caps)?
+        check_name(input.name, UTF8_FLAG, caps)?
         let size = list.len(input.body)
-        let kind: limits.Kind = if slash_end(input.name) {
-            Folder
-        } else {
-            Regular
-        }
-        if kind == Folder && size != 0 {
+        let folder = slash_end(input.name)
+        if folder && size != 0 {
             return Error(Invalid)
         }
         limits.entry(mut budget, size)?
@@ -254,35 +251,29 @@ fn write_files(
         let packed = list.len(body)
         limits.ratio(size, packed, caps.ratio)?
         let wide = force_zip64 || size >= MAX32 || packed >= MAX32 || written >= MAX32
-        let rec = Record(
-            paths: list.new(),
-            name: clone(input.name),
-            kind: kind,
-            method: input.method,
-            flags: flags,
+        let rec = WrittenEntry(
+            offset: written,
+            packed: packed,
             crc: std.crc32.hash(input.body),
-            numbers: Numbers(size: size, packed: packed, offset: written, disk: 0),
+            folder: folder,
             wide: wide,
         )
-        limits.emit(mut written, mut budget, caps.input_bytes, file_header(rec, wide, false), sink)?
+        file_header(mut header, input, rec, false)
+        limits.emit(mut written, mut budget, caps.input_bytes, header, sink)?
         limits.emit(mut written, mut budget, caps.input_bytes, body, sink)?
         list.push(mut records, take rec)
     }
     let start = written
     let mut wide = force_zip64
-    for rec in records {
-        limits.emit(
-            mut written,
-            mut budget,
-            caps.input_bytes,
-            file_header(rec, rec.wide, true),
-            sink,
-        )?
+    for i in 0u64 .. count {
+        let rec = view records[i]
+        file_header(mut header, inputs[i], rec, true)
+        limits.emit(mut written, mut budget, caps.input_bytes, header, sink)?
         wide = wide || rec.wide
     }
     wide = wide || count >= MAX16 || start >= MAX32 || written - start >= MAX32
-    let footer = end_records(count, start, written, wide)
-    limits.emit(mut written, mut budget, caps.input_bytes, footer, sink)?
+    end_records(mut header, count, start, written, wide)
+    limits.emit(mut written, mut budget, caps.input_bytes, header, sink)?
     Ok(written)
 }
 

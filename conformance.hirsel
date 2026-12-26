@@ -45,16 +45,7 @@ fn written_zip(wide: bool) -> Bytes waits {
     list.push(mut files, zip.Input(name: b"d.txt", method: Deflate, body: fixture_text()))
     list.push(mut files, zip.Input(name: b"z.txt", method: Zstd, body: fixture_text()))
     let mut output: Bytes = list.new()
-    let size = result
-        .unwrap(zip.write(
-        files,
-        limits.defaults(),
-        wide,
-        scoped fn(chunk: Bytes) -> Result[(), limits.Error] {
-            list.append(mut output, chunk)
-            Ok(())
-        },
-    ))
+    let size = result.unwrap(write_zip(files, limits.defaults(), wide, mut output))
     check(size == list.len(output), "ZIP writer byte count")
     take output
 }
@@ -323,20 +314,68 @@ fn archive_conformance() -> Result[(), ()] waits {
     Ok(())
 }
 
-fn write_zstd(
+fn write_zip(
     files: List[zip.Input],
     caps: limits.Limits,
+    wide: bool,
     mut output: Bytes,
 ) -> Result[u64, limits.Error] waits {
     zip.write(
         files,
         caps,
-        false,
+        wide,
         scoped fn(chunk: Bytes) -> Result[(), limits.Error] {
             list.append(mut output, chunk)
             Ok(())
         },
     )
+}
+
+@test
+fn zip_writer_header_limits() -> Result[(), ()] waits {
+    let mut files: List[
+        zip.Input,
+    ] = [
+        zip.Input(name: list.filled(65535, b'a'), method: Store, body: b"x"),
+        zip.Input(name: b"b", method: Store, body: b"yz"),
+    ]
+    let expected: List[
+        Expected,
+    ] = [Expected(name: clone(files[0].name), body: b"x"), Expected(name: b"b", body: b"yz")]
+    for wide in [false, true] {
+        let (local, central, footer) = if wide {
+            (50u64, 74u64, 98u64)
+        } else {
+            (30u64, 46u64, 22u64)
+        }
+        let mut caps = limits.defaults()
+        let mut wire: Bytes = list.new()
+        let size = 2 * (local + central + 65536) + 3 + footer
+        caps.input_bytes = size
+        check(write_zip(files, caps, wide, mut wire) == Ok(size), "exact ZIP wire cap")
+        read_zip(wire, expected, false, 0)
+        let mut prefix = 0u64
+        for width in [local + 65535, 1u64, local + 1, 2u64, central + 65535, central + 1, footer] {
+            caps.input_bytes = prefix + width - 1
+            let mut output: Bytes = list.new()
+            check(
+                write_zip(files, caps, wide, mut output) == Error(InputLimit)
+                    && output == list.slice(wire, 0, prefix),
+                "wire cap must stop before the first oversized chunk",
+            )
+            prefix += width
+        }
+    }
+    list.push(mut files[0].name, b'a')
+    for wide in [false, true] {
+        let mut output: Bytes = list.new()
+        check(
+            write_zip(files, limits.defaults(), wide, mut output) == Error(EntryLimit)
+                && list.is_empty(output),
+            "ZIP64 cannot widen the name length",
+        )
+    }
+    Ok(())
 }
 
 @test
@@ -347,19 +386,19 @@ fn zip_zstd_writer_limits() -> Result[(), ()] waits {
     let mut output: Bytes = list.new()
     caps.zstd_window_bytes = list.len(fixture_text()) - 1
     check(
-        write_zstd(files, caps, mut output) == Error(WindowLimit) && list.len(output) == 0,
+        write_zip(files, caps, false, mut output) == Error(WindowLimit) && list.len(output) == 0,
         "writer emitted a single-segment frame above the reader window",
     )
     caps.zstd_window_bytes += 1
-    let size = result.unwrap(write_zstd(files, caps, mut output))
+    let size = result.unwrap(write_zip(files, caps, false, mut output))
     check(zip_result(output, caps, 0) == Ok(()), "exact single-segment window")
     caps.input_bytes = size
     list.clear(mut output)
-    check(write_zstd(files, caps, mut output) == Ok(size), "exact ZIP wire cap")
+    check(write_zip(files, caps, false, mut output) == Ok(size), "exact ZIP wire cap")
     caps.input_bytes = 1
     list.clear(mut output)
     check(
-        write_zstd(files, caps, mut output) == Error(InputLimit) && list.len(output) == 0,
+        write_zip(files, caps, false, mut output) == Error(InputLimit) && list.len(output) == 0,
         "frame cannot fit the remaining wire budget",
     )
     Ok(())
@@ -387,7 +426,7 @@ fn zip_zstd_repeated_members() -> Result[(), ()] waits {
     let mut caps = limits.defaults()
     caps.zstd_window_bytes = 131072
     let mut output: Bytes = list.new()
-    let size = result.unwrap(write_zstd(files, caps, mut output))
+    let size = result.unwrap(write_zip(files, caps, false, mut output))
     let mut at = 0u64
     let mut expected: List[Expected] = list.new()
     for file in files {
@@ -421,7 +460,7 @@ fn zip_zstd_repeated_members() -> Result[(), ()] waits {
     caps.zstd_window_bytes -= 1
     list.clear(mut output)
     check(
-        write_zstd(files, caps, mut output) == Error(WindowLimit) && list.len(output) == 0,
+        write_zip(files, caps, false, mut output) == Error(WindowLimit) && list.len(output) == 0,
         "writer ignored the multi-block window limit",
     )
     Ok(())
