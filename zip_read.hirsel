@@ -114,6 +114,8 @@ fn zip64_directory(
     Ok(DirectoryInfo(offset: offset64, end: at, count: count64))
 }
 
+const HEADER_LOOKAHEAD: u64 = 128
+
 fn central(
     at: u64,
     end: u64,
@@ -121,7 +123,11 @@ fn central(
     mut budget: limits.Budget,
     source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
 ) -> Result[(Record, u64), limits.Error] waits {
-    let fixed = limits.fetch(mut budget, end, at, 46, source)?
+    if at > end || end - at < 46 {
+        return Error(Truncated)
+    }
+    let width = order.min(end - at, 46 + HEADER_LOOKAHEAD)
+    let fixed = limits.fetch(mut budget, end, at, width, source)?
     let signature: u32 = list.word_le(fixed, 0)
     if signature != CENTRAL {
         return Error(Invalid)
@@ -132,8 +138,16 @@ fn central(
     let name_width = u16_at(fixed, 28)
     let extra_width = u16_at(fixed, 30)
     let comment_width = u16_at(fixed, 32)
-    let data = limits.fetch(mut budget, end, at + 46, name_width + extra_width, source)?
-    let next = at + 46 + list.len(data)
+    let header_width = 46 + name_width + extra_width
+    let mut fields: Bytes = list.new()
+    let data = if header_width <= width {
+        limits.step(mut budget)?
+        list.slice(fixed, 46, header_width)
+    } else {
+        fields = limits.fetch(mut budget, end, at + 46, name_width + extra_width, source)?
+        view fields
+    }
+    let next = at + header_width
     if comment_width > end - next {
         return Error(Truncated)
     }
@@ -174,7 +188,11 @@ fn local(
     mut budget: limits.Budget,
     source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
 ) -> Result[(Record, u64), limits.Error] waits {
-    let fixed = limits.fetch(mut budget, end, at, 30, source)?
+    if at > end || end - at < 30 {
+        return Error(Truncated)
+    }
+    let width = order.min(end - at, 30 + HEADER_LOOKAHEAD)
+    let fixed = limits.fetch(mut budget, end, at, width, source)?
     let signature: u32 = list.word_le(fixed, 0)
     if signature != LOCAL {
         return Error(Invalid)
@@ -184,7 +202,15 @@ fn local(
     check_flags(flags, method)?
     let name_width = u16_at(fixed, 26)
     let extra_width = u16_at(fixed, 28)
-    let data = limits.fetch(mut budget, end, at + 30, name_width + extra_width, source)?
+    let header_width = 30 + name_width + extra_width
+    let mut fields: Bytes = list.new()
+    let data = if header_width <= width {
+        limits.step(mut budget)?
+        list.slice(fixed, 30, header_width)
+    } else {
+        fields = limits.fetch(mut budget, end, at + 30, name_width + extra_width, source)?
+        view fields
+    }
     let name: Bytes = clone(list.slice(data, 0, name_width))
     check_name(name, flags, caps)?
     let nums = Numbers(size: u32_at(fixed, 22), packed: u32_at(fixed, 18), offset: 0, disk: 0)
@@ -211,7 +237,7 @@ fn local(
         numbers: numbers,
         wide: nums.size == MAX32 || nums.packed == MAX32,
     )
-    Ok((take record, at + 30 + list.len(data)))
+    Ok((take record, at + header_width))
 }
 
 fn descriptor_matches(data: Bytes, at: u64, rec: Record, wide: bool) -> bool {
@@ -456,7 +482,7 @@ fn copy_stored(
     end: u64,
     mut budget: limits.Budget,
     source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
-    sink: scoped fn(Bytes) -> Result[(), limits.Error] waits,
+    sink: scoped fn(take Bytes) -> Result[(), limits.Error] waits,
 ) -> Result[Decoded, limits.Error] waits {
     let mut crc = 0u32
     let mut at = start
@@ -464,7 +490,7 @@ fn copy_stored(
         let n = order.min(CHUNK, end - at)
         let data = limits.fetch(mut budget, end, at, n, source)?
         crc = std.crc32.update(crc, data, 0, n)
-        sink(data)?
+        sink(take data)?
         at += n
     }
     Ok(Decoded(packed: end - start, size: end - start, crc: crc))
@@ -479,7 +505,7 @@ fn decompress(
     over_limit: limits.Error,
     mut budget: limits.Budget,
     source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
-    sink: scoped fn(Bytes) -> Result[(), limits.Error] waits,
+    sink: scoped fn(take Bytes) -> Result[(), limits.Error] waits,
 ) -> Result[Decoded, limits.Error] waits {
     let mut flate = if method == Deflate {
         Some(std.flate.decoder(Raw))
@@ -494,7 +520,6 @@ fn decompress(
     let mut crc = 0u32
     let mut at = start
     let mut decoded = 0u64
-    let mut piece: Bytes = list.with_capacity(CHUNK)
     let mut input: Bytes = list.new()
     let mut lo = 0u64
     while true {
@@ -505,7 +530,7 @@ fn decompress(
             lo = 0
         }
         limits.step(mut budget)?
-        list.clear(mut piece)
+        let mut piece: Bytes = list.with_capacity(CHUNK)
         let step = if let Some(mut d) = flate {
             match std.flate.decode_step_bounded(
                 mut d,
@@ -533,7 +558,7 @@ fn decompress(
         decoded += step.produced
         if step.produced != 0 {
             crc = std.crc32.update(crc, piece, 0, step.produced)
-            sink(piece)?
+            sink(take piece)?
         }
         if step.stop == Done {
             let packed = at - start - (list.len(input) - lo)
@@ -552,7 +577,7 @@ fn transfer(
     caps: limits.Limits,
     mut budget: limits.Budget,
     source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
-    sink: scoped fn(Bytes) -> Result[(), limits.Error] waits,
+    sink: scoped fn(take Bytes) -> Result[(), limits.Error] waits,
 ) -> Result[(), limits.Error] waits {
     let end = start + rec.numbers.packed
     let decoded = if rec.method == Store {
@@ -600,7 +625,7 @@ fn read_entry(
             caps,
             mut budget,
             source,
-            scoped fn(chunk: Bytes) -> Result[(), limits.Error] {
+            scoped fn(take chunk: Bytes) -> Result[(), limits.Error] {
                 list.append(mut target, chunk)
                 Ok(())
             },
@@ -608,10 +633,11 @@ fn read_entry(
         limits.link(target, caps.depth)?
         receive(ZipEntry(take item))?
         let n = list.len(target)
-        receive(ZipData(clone(list.slice(target, 0, order.min(n, CHUNK)))))?
-        if n > CHUNK {
-            receive(ZipData(clone(list.slice(target, CHUNK, n))))?
+        if n <= CHUNK {
+            return receive(ZipData(take target))
         }
+        receive(ZipData(clone(list.slice(target, 0, CHUNK))))?
+        receive(ZipData(clone(list.slice(target, CHUNK, n))))?
         return Ok(())
     }
     receive(ZipEntry(take item))?
@@ -621,8 +647,8 @@ fn read_entry(
         caps,
         mut budget,
         source,
-        scoped fn(chunk: Bytes) -> Result[(), limits.Error] waits {
-            receive(ZipData(clone(chunk)))
+        scoped fn(take chunk: Bytes) -> Result[(), limits.Error] waits {
+            receive(ZipData(take chunk))
         },
     )
 }
@@ -663,6 +689,23 @@ fn forward_read(
     Ok(clone(list.slice(stream.data, 0, size)))
 }
 
+fn buffer_chunk(mut chunks: List[Bytes], take chunk: Bytes) {
+    let count = list.len(chunks)
+    if count == 0 || list.len(chunks[count - 1]) == CHUNK {
+        list.push(mut chunks, take chunk)
+        return
+    }
+    let n = list.len(chunk)
+    let fill = order.min(CHUNK - list.len(chunks[count - 1]), n)
+    list.append(mut chunks[count - 1], list.slice(chunk, 0, fill))
+    if fill < n {
+        let mut rest = take chunk
+        list.copy_within(mut rest, fill, 0, n - fill)
+        list.truncate(mut rest, n - fill)
+        list.push(mut chunks, take rest)
+    }
+}
+
 fn read_local_descriptor(
     take input_record: Record,
     payload: u64,
@@ -674,28 +717,21 @@ fn read_local_descriptor(
 ) -> Result[u64, limits.Error] waits {
     let mut rec = take input_record
     let (max_output, over_limit) = limits.output_bound(budget, size - payload)?
-    let mut contents: Bytes = list.new()
-    let mut given = false
+    let mut contents: List[Bytes] = list.new()
     let decoded = if rec.method == Store {
         // Store has no end marker. A directory or a local size is required.
         if rec.numbers.packed == 0 || rec.numbers.packed > size - payload {
             return Error(Unsupported)
         }
         verify_entry(rec, caps, mut budget)?
-        receive(ZipEntry(Member(
-            name: clone(rec.name),
-            kind: rec.kind,
-            method: rec.method,
-            size: rec.numbers.size,
-        )))?
-        given = true
+        receive(ZipEntry(member(rec)))?
         copy_stored(
             payload,
             payload + rec.numbers.packed,
             mut budget,
             source,
-            scoped fn(chunk: Bytes) -> Result[(), limits.Error] waits {
-                receive(ZipData(clone(chunk)))
+            scoped fn(take chunk: Bytes) -> Result[(), limits.Error] waits {
+                receive(ZipData(take chunk))
             },
         )?
     } else {
@@ -708,8 +744,8 @@ fn read_local_descriptor(
             over_limit,
             mut budget,
             source,
-            scoped fn(chunk: Bytes) -> Result[(), limits.Error] {
-                list.append(mut contents, chunk)
+            scoped fn(take chunk: Bytes) -> Result[(), limits.Error] {
+                buffer_chunk(mut contents, take chunk)
                 Ok(())
             },
         )?
@@ -725,20 +761,12 @@ fn read_local_descriptor(
     rec.numbers.size = decoded.size
     rec.crc = decoded.crc
     let next = descriptor_end(rec, rec.wide, payload + decoded.packed, size, mut budget, source)?
-    if !given {
+    if rec.method != Store {
         verify_entry(rec, caps, mut budget)?
-        receive(ZipEntry(Member(
-            name: clone(rec.name),
-            kind: rec.kind,
-            method: rec.method,
-            size: decoded.size,
-        )))?
-        let mut at = 0u64
-        while at < decoded.size {
+        receive(ZipEntry(member(rec)))?
+        for take chunk in contents {
             limits.step(mut budget)?
-            let n = order.min(CHUNK, decoded.size - at)
-            receive(ZipData(clone(list.slice(contents, at, at + n))))?
-            at += n
+            receive(ZipData(take chunk))?
         }
     }
     Ok(next)

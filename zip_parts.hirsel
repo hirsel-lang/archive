@@ -133,7 +133,9 @@ fn transfer_part(
         scoped fn(at: u64, n: u64) -> Result[Bytes, limits.Error] {
             Ok(clone(list.slice(input, at, at + n)))
         },
-        sink,
+        scoped fn(take chunk: Bytes) -> Result[(), limits.Error] waits {
+            sink(chunk)
+        },
     )
 }
 
