@@ -151,17 +151,11 @@ fn classify(kind: limits.Kind) -> EntryKind {
 
 pub fn inspect_tar(data: Bytes, caps: limits.Limits) -> Result[(), limits.Error] waits {
     let mut state = policy(caps)
-    tar.read(
-        list.len(data),
+    tar.inspect(
+        data,
         caps,
-        0,
-        scoped fn(at: u64, n: u64) -> Result[Bytes, limits.Error] {
-            Ok(clone(list.slice(data, at, at + n)))
-        },
-        scoped fn(event: tar.Event) -> Result[(), limits.Error] {
-            if let TarEntry(m) = event {
-                let _ = entry(mut state, m.name, classify(m.kind), m.link_name, m.size, m.size)?
-            }
+        scoped fn(m: tar.Member) -> Result[(), limits.Error] {
+            let _ = entry(mut state, m.name, classify(m.kind), m.link_name, m.size, m.size)?
             Ok(())
         },
     )

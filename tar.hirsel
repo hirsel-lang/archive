@@ -322,6 +322,7 @@ fn read_members(
     size: u64,
     caps: limits.Limits,
     mut budget: limits.Budget,
+    emit_data: bool,
     source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
     receive: scoped fn(Event) -> Result[(), limits.Error] waits,
 ) -> Result[(), limits.Error] waits {
@@ -382,7 +383,14 @@ fn read_members(
             let end = at + count
             while at < end {
                 let chunk = order.min(end - at, CHUNK)
-                receive(TarData(limits.fetch(mut budget, end, at, chunk, source)?))?
+                if emit_data {
+                    receive(TarData(limits.fetch(mut budget, end, at, chunk, source)?))?
+                } else {
+                    if at > end || chunk > end - at {
+                        return Error(Truncated)
+                    }
+                    limits.step(mut budget)?
+                }
                 at += chunk
             }
             count
@@ -411,5 +419,29 @@ pub fn read(
     receive: scoped fn(Event) -> Result[(), limits.Error] waits,
 ) -> Result[(), limits.Error] waits {
     let mut budget = limits.new_budget(caps, size, depth)?
-    read_members(size, caps, mut budget, source, receive)
+    read_members(size, caps, mut budget, true, source, receive)
+}
+
+pkg fn inspect(
+    data: Bytes,
+    caps: limits.Limits,
+    receive: scoped fn(Member) -> Result[(), limits.Error] waits,
+) -> Result[(), limits.Error] waits {
+    let size = list.len(data)
+    let mut budget = limits.new_budget(caps, size, 0)?
+    read_members(
+        size,
+        caps,
+        mut budget,
+        false,
+        scoped fn(at: u64, n: u64) -> Result[Bytes, limits.Error] {
+            Ok(clone(list.slice(data, at, at + n)))
+        },
+        scoped fn(event: Event) -> Result[(), limits.Error] waits {
+            if let TarEntry(m) = event {
+                return receive(m)
+            }
+            Ok(())
+        },
+    )
 }
