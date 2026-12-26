@@ -652,11 +652,15 @@ fn forward_read(
     if list.len(more) != size - buffered {
         return Error(Truncated)
     }
-    let mut data: Bytes = clone(list.slice(stream.data, start, list.len(stream.data)))
-    list.append(mut data, more)
-    stream.data = clone(data)
+    if start != 0 {
+        if buffered != 0 {
+            list.copy_within(mut stream.data, start, 0, buffered)
+        }
+        list.truncate(mut stream.data, buffered)
+    }
+    list.append(mut stream.data, more)
     stream.start = at
-    Ok(take data)
+    Ok(clone(list.slice(stream.data, 0, size)))
 }
 
 fn read_local_descriptor(

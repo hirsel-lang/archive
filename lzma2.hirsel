@@ -201,6 +201,23 @@ fn match_length(mut d: Decoder, input: Bytes, pos: u64) -> Result[u64, limits.Er
     length(mut d, input, REP_LENGTH, pos)
 }
 
+pkg fn copy_match(mut out: Bytes, dist: u64, len: u64) {
+    let at = list.len(out)
+    if dist == 1 {
+        let byte = out[at - 1]
+        list.fill(mut out, len, byte)
+        return
+    }
+    list.fill(mut out, len, 0)
+    let mut copied = order.min(dist, len)
+    list.copy_within(mut out, at - dist, at, copied)
+    while copied < len {
+        let n = order.min(copied, len - copied)
+        list.copy_within(mut out, at, at + copied, n)
+        copied += n
+    }
+}
+
 fn compressed(
     mut d: Decoder,
     input: Bytes,
@@ -233,10 +250,7 @@ fn compressed(
             if dist > pos || dist > dictionary || len > end - list.len(out) {
                 return Error(Invalid)
             }
-            for _ in 0u64 .. len {
-                let b = out[list.len(out) - dist]
-                list.push(mut out, b)
-            }
+            copy_match(mut out, dist, len)
         }
     }
     normalize(mut d, input)?

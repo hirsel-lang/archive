@@ -121,14 +121,17 @@ fn record(mut state: Policy, path: Bytes, kind: EntryKind, size: u64) -> Result[
                 if old != Parent || kind != Directory {
                     return Error(Overlap)
                 }
+                map.insert(mut state.paths, take key, (id, Explicit(kind)))
             } else if old != Parent && old != Explicit(Directory) {
                 return Error(UnsafePath)
             }
-        }
-        if last {
-            map.insert(mut state.paths, take key, (id, Explicit(kind)))
-        } else if !map.contains(state.paths, key) {
-            map.insert(mut state.paths, take key, (id, Parent))
+        } else {
+            let status = if last {
+                Explicit(kind)
+            } else {
+                Parent
+            }
+            map.insert(mut state.paths, take key, (id, status))
         }
         parent = id
         start = end + 1

@@ -1,4 +1,21 @@
 @test
+fn lzma2_match_overlap_class() -> Result[(), ()] {
+    for dist in 1u64 .. 33 {
+        for len in 1u64 .. 274 {
+            let mut got: Bytes = b"0123456789abcdefghijklmnopqrstuv"
+            let mut want: Bytes = b"0123456789abcdefghijklmnopqrstuv"
+            for _ in 0u64 .. len {
+                let byte = want[list.len(want) - dist]
+                list.push(mut want, byte)
+            }
+            xz.copy_match(mut got, dist, len)
+            check(got == want, "LZMA2 forward overlap copy")
+        }
+    }
+    Ok(())
+}
+
+@test
 fn xz_good_vectors() -> Result[(), ()] {
     check(
         xz.decode(

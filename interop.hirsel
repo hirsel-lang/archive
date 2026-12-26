@@ -235,6 +235,43 @@ fn xz_continued_state() -> Result[(), ()] {
 }
 
 @test
+fn ar_field_boundaries() -> Result[(), ()] {
+    let mut members: List[
+        ar.Member,
+    ] = [ar.file(b"0123456789abcdef", b"abc"), ar.file(b"short", b""), ar.file(b"a b", b"de")]
+    members[0].mtime = 999999999999
+    members[0].uid = 999999
+    members[0].gid = 999999
+    members[0].mode = 16777215
+    for format in [ar.Common, ar.Gnu, ar.Bsd] {
+        let mut caps = limits.defaults()
+        let wire = result.unwrap(ar.write(members, format, caps))
+        let decoded = result.unwrap(ar.read(wire, caps))
+        check(list.len(decoded) == list.len(members), "ar member count")
+        for i in 0u64 .. list.len(members) {
+            let m = view decoded[i]
+            let expected = view members[i]
+            check(
+                m.name == expected.name
+                    && m.body == expected.body
+                    && m.mtime == expected.mtime
+                    && m.uid == expected.uid
+                    && m.gid == expected.gid
+                    && m.mode == expected.mode,
+                "ar names and full-width fields",
+            )
+        }
+        caps.input_bytes = list.len(wire)
+        check(ar.write(members, format, caps) == Ok(clone(wire)), "exact ar input limit")
+        caps.input_bytes -= 1
+        check(ar.write(members, format, caps) == Error(InputLimit), "short ar input limit")
+    }
+    members[0].uid += 1
+    check(ar.write(members, Gnu, limits.defaults()) == Error(Invalid), "overwide ar uid")
+    Ok(())
+}
+
+@test
 fn ar_index_and_envelope_errors() -> Result[(), ()] {
     let caps = limits.defaults()
     let wire = gnu_ar()
