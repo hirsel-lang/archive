@@ -33,12 +33,21 @@ fn empty_pax() -> Pax {
 }
 
 fn zeros(data: Bytes) -> bool {
-    list.all(
-        data,
-        scoped fn(byte: u8) -> bool {
-            byte == 0
-        },
-    )
+    let n = list.len(data)
+    let mut at = 0u64
+    while at + 8 <= n {
+        if list.word_le::[u64](data, at) != 0 {
+            return false
+        }
+        at += 8
+    }
+    while at < n {
+        if data[at] != 0 {
+            return false
+        }
+        at += 1
+    }
+    true
 }
 
 fn field_end(block: Bytes, start: u64, width: u64) -> Result[u64, limits.Error] {
@@ -178,11 +187,10 @@ fn pax_records(mut pax: Pax, data: Bytes, mut budget: limits.Budget) -> Result[(
             return Error(Invalid)
         }
         let key_start = space + 1
-        let mut eq = key_start
-        while eq < newline && data[eq] != 61 {
-            eq += 1
+        let Some(eq) = list.find_byte(data, key_start, newline, 61) else {
+            return Error(Invalid)
         }
-        if eq == key_start || eq == newline || list.find_byte(data, key_start, eq, 0) != None() {
+        if eq == key_start || list.find_byte(data, key_start, eq, 0) != None() {
             return Error(Invalid)
         }
         let key = list.slice(data, key_start, eq)

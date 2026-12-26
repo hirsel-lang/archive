@@ -18,3 +18,56 @@ fn pax_digit_boundaries() -> Result[(), ()] {
     }
     Ok(())
 }
+
+@test
+fn tar_hot_path_differential() -> Result[(), String] {
+    for n in 0u64 .. 66 {
+        let mut data: Bytes = list.new()
+        list.fill(mut data, n, 0u8)
+        if !zeros(data) {
+            return Error("all-zero input was rejected")
+        }
+        for offset in 0u64 .. n {
+            data[offset] = 1
+            if zeros(data) {
+                return Error("nonzero input was accepted")
+            }
+            data[offset] = 0
+        }
+    }
+
+    for key_len in 1u64 .. 65 {
+        let mut key: Bytes = list.new()
+        list.fill(mut key, key_len, b'k')
+        let mut data: Bytes = list.new()
+        pax_record(mut data, key, b"v")
+        let mut parsed = empty_pax()
+        let mut budget = result.unwrap(limits.new_budget(limits.defaults(), list.len(data), 0))
+        if pax_records(mut parsed, data, mut budget) != Ok(()) {
+            return Error("valid PAX key was rejected")
+        }
+    }
+
+    let mut data: Bytes = list.new()
+    pax_record(mut data, b"path", b"alpha")
+    pax_record(mut data, b"size", b"42")
+    pax_record(mut data, b"mtime", b"-1.25")
+    let mut parsed = empty_pax()
+    let mut budget = result.unwrap(limits.new_budget(limits.defaults(), list.len(data), 0))
+    if pax_records(mut parsed, data, mut budget) != Ok(()) {
+        return Error("valid PAX records were rejected")
+    }
+    match parsed.path {
+        Some(Some(value)) if value == b"alpha" => (),
+        _ => return Error("PAX path value changed"),
+    }
+    match parsed.size {
+        Some(Some(value)) if value == 42 => (),
+        _ => return Error("PAX size value changed"),
+    }
+    match parsed.mtime {
+        Some(Some(value)) if value.seconds == -2 && value.nanos == 750000000 => (),
+        _ => return Error("PAX time value changed"),
+    }
+    Ok(())
+}
