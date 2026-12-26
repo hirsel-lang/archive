@@ -15,6 +15,34 @@ pub fn file(take name: Bytes, take body: Bytes) -> Member {
     Member(name: take name, body: take body, mode: 420, uid: 0, gid: 0, mtime: 0)
 }
 
+pub type Kind: key = File | External | NameTable | SymbolIndex
+
+pub type Span {
+    name: Bytes,
+    kind: Kind,
+    data_offset: u64,
+    data_size: u64,
+    mode: u64,
+    uid: u64,
+    gid: u64,
+    mtime: u64,
+}
+
+pub fn recognizes(data: Bytes) -> bool noalloc {
+    if list.len(data) < 8 {
+        return false
+    }
+    let magic = list.slice(data, 0, 8)
+    magic == b"!<arch>\n" || magic == b"!<thin>\n"
+}
+
+fn bsd_index(name: Bytes) -> bool {
+    name == b"__.SYMDEF"
+        || name == b"__.SYMDEF SORTED"
+        || name == b"__.SYMDEF_64"
+        || name == b"__.SYMDEF_64 SORTED"
+}
+
 fn trim(data: Bytes, pad: u8) -> u64 {
     let mut end = list.len(data)
     while end > 0 && data[end - 1] == pad {
@@ -45,6 +73,9 @@ fn valid_name(name: Bytes, depth: u64) -> Result[(), limits.Error] {
     if name[n - 1] == 47 || list.find_byte(name, 0, n, 10) != None() {
         return Error(UnsafePath)
     }
+    if let None = string.view_utf8(name) {
+        return Error(Invalid)
+    }
     Ok(())
 }
 
@@ -73,6 +104,7 @@ fn member_name(
     tag: Bytes,
     body: Bytes,
     table: Map[u64, Bytes],
+    left: u64,
 ) -> Result[(Bytes, u64), limits.Error] {
     let n = list.len(tag)
     if n == 0 {
@@ -83,6 +115,9 @@ fn member_name(
         if len == 0 || len > list.len(body) {
             return Error(Invalid)
         }
+        if len > left {
+            return Error(InputLimit)
+        }
         let end = trim(list.slice(body, 0, len), 0)
         return Ok((clone(list.slice(body, 0, end)), len))
     }
@@ -90,6 +125,9 @@ fn member_name(
         let offset = number(list.slice(tag, 1, n), 10, false)?
         let Some(name) = map.get(table, offset) else {
             return Error(Invalid)
+        }
+        if list.len(name) > left {
+            return Error(InputLimit)
         }
         return Ok((clone(name), 0))
     }
@@ -101,19 +139,26 @@ fn member_name(
     Ok((clone(list.slice(tag, 0, end)), 0))
 }
 
-pub fn read(data: Bytes, caps: limits.Limits) -> Result[List[Member], limits.Error] {
+/// Physical records in wire order. Both the GNU table and cumulative decoded
+/// names must fit name_bytes. Body bytes stay in the input.
+pub fn directory(
+    data: Bytes,
+    caps: limits.Limits,
+    name_bytes: u64,
+) -> Result[List[Span], limits.Error] {
     let n = list.len(data)
     let mut budget = limits.new_budget(caps, n, 0)?
     if n < 8 {
         return Error(Truncated)
     }
-    if list.slice(data, 0, 8) != b"!<arch>\n" {
+    if !recognizes(data) {
         return Error(Invalid)
     }
-    let mut result_members: List[Member] = list.new()
+    let thin = list.slice(data, 0, 8) == b"!<thin>\n"
+    let mut records: List[Span] = list.new()
     let mut table: Map[u64, Bytes] = map.new()
     let mut seen_table = false
-    let mut names_left = caps.input_bytes
+    let mut names_left = order.min(name_bytes, caps.input_bytes)
     let mut at = 8u64
     while at < n {
         limits.step(mut budget)?
@@ -133,12 +178,19 @@ pub fn read(data: Bytes, caps: limits.Limits) -> Result[List[Member], limits.Err
         let mode = number(list.slice(header, 40, 48), 8, special)?
         let size = number(list.slice(header, 48, 58), 10, false)?
         at += 60
-        if size > n - at {
+        let external = thin && !special
+        let stored = if external {
+            0u64
+        } else {
+            size
+        }
+        let start = at
+        if stored > n - at {
             return Error(Truncated)
         }
-        let body = list.slice(data, at, at + size)
-        at += size
-        if size % 2 != 0 {
+        let body = list.slice(data, at, at + stored)
+        at += stored
+        if stored % 2 != 0 {
             if at == n {
                 return Error(Truncated)
             }
@@ -151,33 +203,107 @@ pub fn read(data: Bytes, caps: limits.Limits) -> Result[List[Member], limits.Err
             if seen_table {
                 return Error(Invalid)
             }
+            if size > name_bytes {
+                return Error(InputLimit)
+            }
             seen_table = true
             table = names(body, mut budget)?
-        } else if !special {
-            let (take name, skip) = member_name(tag, body, table)?
-            if name != b"__.SYMDEF" && name != b"__.SYMDEF SORTED" {
-                if list.len(name) > names_left {
-                    return Error(InputLimit)
-                }
-                names_left -= list.len(name)
-                valid_name(name, caps.depth)?
-                limits.entry(mut budget, size - skip)?
-                limits.ratio(size - skip, size - skip, caps.ratio)?
-                list.push(
-                    mut result_members,
-                    Member(
-                        name: take name,
-                        body: clone(list.slice(body, skip, size)),
-                        mode: mode,
-                        uid: uid,
-                        gid: gid,
-                        mtime: mtime,
-                    ),
-                )
+        }
+        let (take name, skip) = if special {
+            (clone(tag), 0u64)
+        } else {
+            member_name(tag, body, table, names_left)?
+        }
+        if list.len(name) > names_left {
+            return Error(InputLimit)
+        }
+        names_left -= list.len(name)
+        let kind: Kind = if tag == b"//" {
+            NameTable
+        } else if special || bsd_index(name) {
+            SymbolIndex
+        } else {
+            valid_name(name, caps.depth)?
+            if external {
+                External
+            } else {
+                File
             }
         }
+        let payload = size - skip
+        if kind == SymbolIndex || kind == NameTable {
+            if external {
+                return Error(Invalid)
+            }
+            limits.entry(mut budget, 0)?
+        } else {
+            limits.entry(mut budget, payload)?
+            limits.ratio(payload, payload, caps.ratio)?
+        }
+        list.push(
+            mut records,
+            Span(
+                name: take name,
+                kind: kind,
+                data_offset: if external {
+                    0
+                } else {
+                    start + skip
+                },
+                data_size: payload,
+                mode: mode,
+                uid: uid,
+                gid: gid,
+                mtime: mtime,
+            ),
+        )
     }
-    Ok(take result_members)
+    Ok(take records)
+}
+
+pub fn member_data(data: Bytes, span: Span) -> Result[View[Bytes], limits.Error] in data noalloc {
+    let at = span.data_offset
+    if span.kind == External || at == 0 {
+        return Error(Unsupported)
+    }
+    if at > list.len(data) || span.data_size > list.len(data) - at {
+        return Error(Truncated)
+    }
+    Ok(list.slice(data, at, at + span.data_size))
+}
+
+pub fn find_member(records: List[Span], name: Bytes) -> Option[View[Span]] in records noalloc {
+    for record in records {
+        if record.name == name {
+            return Some(record)
+        }
+    }
+    None()
+}
+
+/// Materialize ordinary members only. A thin archive has no inline file bodies.
+pub fn read(data: Bytes, caps: limits.Limits) -> Result[List[Member], limits.Error] {
+    if list.len(data) >= 8 && list.slice(data, 0, 8) == b"!<thin>\n" {
+        return Error(Unsupported)
+    }
+    let records = directory(data, caps, caps.input_bytes)?
+    let mut members: List[Member] = list.new()
+    for record in records {
+        if record.kind == File {
+            list.push(
+                mut members,
+                Member(
+                    name: clone(record.name),
+                    body: clone(member_data(data, record)?),
+                    mode: record.mode,
+                    uid: record.uid,
+                    gid: record.gid,
+                    mtime: record.mtime,
+                ),
+            )
+        }
+    }
+    Ok(take members)
 }
 
 fn number_field(mut out: Bytes, value: u64, base: u32, width: u64) -> Result[(), limits.Error] {
@@ -218,7 +344,7 @@ pub fn write(
         let m = view members[i]
         limits.step(mut budget)?
         valid_name(m.name, caps.depth)?
-        if m.name == b"__.SYMDEF" || m.name == b"__.SYMDEF SORTED" {
+        if bsd_index(m.name) {
             return Error(Invalid)
         }
         limits.entry(mut budget, list.len(m.body))?
@@ -233,6 +359,7 @@ pub fn write(
     }
     let mut out: Bytes = b"!<arch>\n"
     if table_size != 0 {
+        limits.entry(mut budget, 0)?
         check_room(out, table_size, caps.input_bytes)?
         list.append(mut out, b"//")
         list.fill(mut out, 46, 32)

@@ -81,7 +81,17 @@ multi-disk ZIP files are unsupported.
 body, mode, owner IDs and timestamp. It skips symbol indexes, resolves GNU
 `//` table references at name boundaries, and removes BSD `#1/` inline names
 and their NUL padding from the body. It checks numeric fields, exact body
-sizes and the newline after an odd-sized record. Thin archives are unsupported.
+sizes and the newline after an odd-sized record. Member names must be
+UTF-8 and pass the archive path checks.
+
+Use `ar.directory(bytes, caps, name_bytes)` to inspect ordinary and GNU thin
+archives without copying bodies. Each physical record counts against
+`caps.entries`, including GNU name tables, GNU 32-bit and 64-bit symbol tables
+and BSD indexes. The GNU name table and the sum of decoded names each have a
+`name_bytes` limit. `ar.find_member(records, name)` finds the first matching
+span. `ar.member_data(bytes, span)` borrows inline data from the same input.
+An `External` span has offset zero and retains its declared size. Reading
+its body, materializing a thin archive or extracting one returns `Unsupported`.
 
 `ar.file(name, body)` sets mode 0644 and zero owner IDs and timestamp.
 `ar.write(members, format, caps)` preserves order and metadata. Choose
@@ -137,7 +147,9 @@ The decoder returns bytes only after all checks pass.
 
 `interop.hirsel` compares the writers to GNU binutils 2.42 `ar rcD`,
 LLVM 18.1.3 `llvm-ar --format=bsd rcD` and dpkg-deb 1.22.6
-`SOURCE_DATE_EPOCH=0 dpkg-deb -Zxz --root-owner-group -b`. The ar inputs are
+`SOURCE_DATE_EPOCH=0 dpkg-deb -Zxz --root-owner-group -b`. The thin fixture
+uses `ar rcDT thin.a first.o quite-a-long-name.o` with the three bytes `odd`
+and four bytes `even`. The ordinary ar inputs are
 `a` with bytes `abc` and `a rather long file name` with bytes `hello`.
 XZ Utils 5.4.5 encoded 300 copies of `archive test\n` with
 `-T1 --block-size=1200 --lzma2=lc=2,lp=2,pb=4` and 9,000 copies of bytes

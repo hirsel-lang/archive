@@ -26,6 +26,7 @@ jobs:
       floors: '{". --grant Fs --fixture suite=suite": 30}'
       required: |-
         hirsel.ai/archive@1/conformance/ar_index_and_envelope_errors
+        hirsel.ai/archive@1/conformance/ar_thin_and_metadata
         hirsel.ai/archive@1/conformance/ar_interop
         hirsel.ai/archive@1/conformance/archive_conformance
         hirsel.ai/archive@1/conformance/deb_interop

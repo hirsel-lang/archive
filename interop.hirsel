@@ -89,9 +89,65 @@ fn ar_error(data: Bytes, expected: limits.Error) {
 }
 
 @test
+fn ar_thin_and_metadata() -> Result[(), ()] {
+    let mut caps = limits.defaults()
+    let mut thin: Bytes =
+        b"!<thin>\n//                                              30        `\nfirst.o/\nquite-a-long-name.o/\n/0              0           0     0     644     3         `\n/9              0           0     0     644     4         `\n"
+    let records = result.unwrap(ar.directory(thin, caps, 30))
+    check(list.len(records) == 3 && records[0].kind == NameTable, "ar rcDT table")
+    check(
+        result.unwrap(ar.member_data(thin, records[0])) == b"first.o/\nquite-a-long-name.o/\n",
+        "thin table body",
+    )
+    check(records[1].name == b"first.o" && records[1].data_size == 3, "odd external size")
+    check(records[2].name == b"quite-a-long-name.o" && records[2].data_size == 4, "next header")
+    for i in 1u64 .. 3 {
+        check(records[i].kind == External && records[i].data_offset == 0, "external span")
+        if let Ok(_) = ar.member_data(thin, records[i]) {
+            fail("thin file borrowed inline bytes")
+        }
+    }
+    ar_error(thin, Unsupported)
+    check(safe_extract.inspect_ar(thin, caps) == Error(Unsupported), "thin extraction")
+    list.copy_from_slice(mut thin, 98, b"#1/3")
+    if let Ok(_) = ar.directory(thin, caps, 30) {
+        fail("inline name on external member")
+    }
+
+    let mut wire: Bytes =
+        b"!<arch>\n/SYM64/                                         8         `\n\x00\x00\x00\x00\x00\x00\x00\x00"
+    list.append(
+        mut wire,
+        b"#1/12           0           0     0     644     16        `\n__.SYMDEF_64abcd",
+    )
+    let indexes = result.unwrap(ar.directory(wire, caps, 19))
+    check(
+        list.len(indexes) == 2 && indexes[0].kind == SymbolIndex && indexes[1].kind == SymbolIndex,
+        "index kinds",
+    )
+    check(result.unwrap(ar.member_data(wire, indexes[1])) == b"abcd", "inline index span")
+    check(list.is_empty(result.unwrap(ar.read(wire, caps))), "indexes are metadata")
+    let gnu = gnu_ar()
+    if let Ok(_) = ar.directory(gnu, caps, 25) {
+        fail("GNU name table exceeded budget")
+    }
+    caps.entries = 2
+    if let Ok(_) = ar.directory(gnu, caps, 26) {
+        fail("name table missing from physical count")
+    }
+    Ok(())
+}
+
+@test
 fn ar_interop() -> Result[(), ()] {
     let caps = limits.defaults()
-    let members = result.unwrap(ar.read(gnu_ar(), caps))
+    let wire = gnu_ar()
+    let spans = result.unwrap(ar.directory(wire, caps, 26))
+    let Some(long) = ar.find_member(spans, b"a rather long file name") else {
+        fail("long file missing")
+    }
+    check(result.unwrap(ar.member_data(wire, long)) == b"hello", "borrowed GNU body")
+    let members = result.unwrap(ar.read(wire, caps))
     check(
         list.len(members) == 2
             && members[0].name == b"a"
@@ -108,6 +164,9 @@ fn ar_interop() -> Result[(), ()] {
         "BSD inline name padding",
     )
     let mut gnu = gnu_ar()
+    gnu[94] = 255
+    ar_error(gnu, Invalid)
+    gnu = gnu_ar()
     gnu[159] = 49
     ar_error(gnu, Invalid)
     gnu = gnu_ar()
