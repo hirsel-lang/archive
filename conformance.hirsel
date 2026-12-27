@@ -30,10 +30,7 @@ fn written_tar(reverse: bool) -> Bytes waits {
             }
             Ok(clone(list.slice(data, at, at + n)))
         },
-        scoped fn(chunk: Bytes) -> Result[(), limits.Error] {
-            list.append(mut output, chunk)
-            Ok(())
-        },
+        mut output,
     ))
     check(size == list.len(output), "TAR writer byte count")
     take output
