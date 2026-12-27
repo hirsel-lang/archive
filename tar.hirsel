@@ -17,6 +17,7 @@ pub type Member {
     uname: Bytes,
     gname: Bytes,
     mtime: Time,
+    body_offset: u64,
 }
 
 pub type Event = TarEntry(Member) | TarData(Bytes)
@@ -26,6 +27,20 @@ type Pax {
     link_name: Option[Option[Bytes]],
     size: Option[Option[u64]],
     mtime: Option[Option[Time]],
+}
+
+/// A checked cursor over one immutable TAR input. `next` validates and advances
+/// over a complete member, while `body_offset` points into the caller's bytes.
+pub opaque scoped type Reader {
+    data: View[Bytes],
+    size: u64,
+    caps: limits.Limits,
+    budget: limits.Budget,
+    at: u64,
+    pax: Pax,
+    global: Pax,
+    pending: bool,
+    done: bool,
 }
 
 fn empty_pax() -> Pax {
@@ -451,11 +466,139 @@ fn member(block: Bytes, pax: Pax, global: Pax, max_depth: u64) -> Result[Member,
             field(block, 297, 32)?
         },
         mtime: mtime,
+        body_offset: 0,
     ))
 }
 
 fn padding(size: u64) -> u64 {
     (512 - size % 512) % 512
+}
+
+/// Open an immutable TAR input without taking ownership of its body bytes.
+pub fn reader(
+    data: Bytes,
+    caps: limits.Limits,
+    depth: u64,
+) -> Result[Reader, limits.Error] in data {
+    let size = list.len(data)
+    let budget = limits.new_budget(caps, size, depth)?
+    Ok(Reader(
+        data: view data,
+        size: size,
+        caps: caps,
+        budget: budget,
+        at: 0,
+        pax: empty_pax(),
+        global: empty_pax(),
+        pending: false,
+        done: false,
+    ))
+}
+
+/// Return the next member. The member body is the range
+/// `[body_offset, body_offset + size)` in the bytes supplied to `reader`.
+pub fn next(mut r: Reader) -> Result[Option[Member], limits.Error] {
+    if r.done {
+        return Ok(None())
+    }
+    while r.at < r.size {
+        if r.size - r.at < 512 {
+            return Error(Truncated)
+        }
+        limits.step(mut r.budget)?
+        let block = list.slice(r.data, r.at, r.at + 512)
+        r.at += 512
+        if zeros(block) {
+            if r.pending {
+                return Error(Invalid)
+            }
+            if r.size - r.at < 512 {
+                return Error(Truncated)
+            }
+            limits.step(mut r.budget)?
+            let second = list.slice(r.data, r.at, r.at + 512)
+            if !zeros(second) {
+                return Error(Invalid)
+            }
+            r.at += 512
+            while r.at < r.size {
+                let count = order.min(r.size - r.at, CHUNK)
+                limits.step(mut r.budget)?
+                if !zeros(list.slice(r.data, r.at, r.at + count)) {
+                    return Error(Invalid)
+                }
+                r.at += count
+            }
+            r.done = true
+            return Ok(None())
+        }
+        check_header(block)?
+        let marker = block[156]
+        if marker == 120 || marker == 103 {
+            let record_size = octal12(block, 124)?
+            if record_size > r.caps.entry_bytes || record_size > r.size - r.at {
+                return if record_size > r.caps.entry_bytes {
+                    Error(EntryLimit)
+                } else {
+                    Error(Truncated)
+                }
+            }
+            limits.step(mut r.budget)?
+            let data = list.slice(r.data, r.at, r.at + record_size)
+            if marker == 120 {
+                if r.pending {
+                    return Error(Invalid)
+                }
+                pax_records(mut r.pax, data, mut r.budget)?
+                r.pending = true
+            } else {
+                pax_records(mut r.global, data, mut r.budget)?
+            }
+            r.at += record_size
+            let skip = padding(record_size)
+            if skip != 0 {
+                if skip > r.size - r.at {
+                    return Error(Truncated)
+                }
+                limits.step(mut r.budget)?
+                if !zeros(list.slice(r.data, r.at, r.at + skip)) {
+                    return Error(Invalid)
+                }
+                r.at += skip
+            }
+            continue
+        }
+        let mut entry = member(block, r.pax, r.global, r.caps.depth)?
+        if r.pending {
+            r.pax = empty_pax()
+            r.pending = false
+        }
+        let body = r.at
+        if entry.size > r.size - r.at {
+            return Error(Truncated)
+        }
+        if padding(entry.size) > r.size - r.at - entry.size {
+            return Error(Truncated)
+        }
+        limits.entry(mut r.budget, entry.size)?
+        let end = r.at + entry.size
+        while r.at < end {
+            let count = order.min(end - r.at, CHUNK)
+            limits.step(mut r.budget)?
+            r.at += count
+        }
+        let skip = padding(entry.size)
+        if skip != 0 {
+            limits.step(mut r.budget)?
+            if !zeros(list.slice(r.data, r.at, r.at + skip)) {
+                return Error(Invalid)
+            }
+            r.at += skip
+        }
+        entry.body_offset = body
+        return Ok(Some(take entry))
+    }
+    Error(Truncated)
 }
 
 const CHUNK: u64 = 32768
@@ -578,7 +721,7 @@ fn read_members(
 /// Read source ranges in increasing order and emit a header followed by body chunks.
 /// The range for a body's last chunk includes the NUL padding after it.
 /// The caller commits any effects after a successful return.
-pub fn read(
+pub fn stream(
     size: u64,
     caps: limits.Limits,
     depth: u64,
@@ -594,21 +737,9 @@ pkg fn inspect(
     caps: limits.Limits,
     receive: scoped fn(Member) -> Result[(), limits.Error] waits,
 ) -> Result[(), limits.Error] waits {
-    let size = list.len(data)
-    let mut budget = limits.new_budget(caps, size, 0)?
-    read_members(
-        size,
-        caps,
-        mut budget,
-        false,
-        scoped fn(at: u64, n: u64) -> Result[Bytes, limits.Error] {
-            Ok(clone(list.slice(data, at, at + n)))
-        },
-        scoped fn(event: Event) -> Result[(), limits.Error] waits {
-            if let TarEntry(m) = event {
-                return receive(m)
-            }
-            Ok(())
-        },
-    )
+    let mut r = reader(data, caps, 0)?
+    while let Some(m) = next(mut r)? {
+        receive(m)?
+    }
+    Ok(())
 }

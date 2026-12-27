@@ -1,7 +1,7 @@
 // Adversarial TAR and ZIP inputs from go_vectors.hirsel. Path and link checks have no
 // opt-out, and the reader refuses a ZIP before it allocates for a forged count or offset.
 fn tar_result(data: Bytes, caps: limits.Limits) -> Result[(), limits.Error] waits {
-    tar.read(
+    tar.stream(
         list.len(data),
         caps,
         0,

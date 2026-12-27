@@ -463,7 +463,7 @@ fn gather_tar(data: Bytes) -> Result[List[Got], limits.Error] waits {
     let mut heads: List[Got] = list.new()
     let mut starts: List[u64] = list.new()
     let mut all: Bytes = list.new()
-    tar.read(
+    tar.stream(
         list.len(data),
         limits.defaults(),
         0,

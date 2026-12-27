@@ -1,6 +1,9 @@
 # Archive
 
-`tar.read` requests contiguous ranges and emits a member followed by chunks of
+`tar.reader` opens immutable input without taking ownership of its body bytes.
+Repeated `tar.next` calls validate one member and advance over its body. The
+returned member has `body_offset`, so callers slice the original input directly.
+`tar.stream` requests contiguous ranges and emits a member followed by chunks of
 its contents. `tar.write` sorts names by unsigned byte order and requests each
 member's data by its index in the original input list. `tar.file` sets mode 0644,
 zero ownership and empty owner names. Supply the mtime explicitly. The reader

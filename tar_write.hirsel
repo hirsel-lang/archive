@@ -14,6 +14,7 @@ pub fn file(take name: Bytes, size: u64, mtime: Time) -> Member {
         uname: list.new(),
         gname: list.new(),
         mtime: mtime,
+        body_offset: 0,
     )
 }
 
@@ -54,6 +55,23 @@ fn make_header(
     put_octal(mut block, 148, 7, sum)
     block[155] = 32
     take block
+}
+
+fn append_step(
+    mut out: Bytes,
+    mut written: u64,
+    caps: limits.Limits,
+    mut budget: limits.Budget,
+    data: Bytes,
+) -> Result[u64, limits.Error] {
+    let n = list.len(data)
+    if n > caps.input_bytes - written {
+        return Error(InputLimit)
+    }
+    list.append(mut out, data)
+    written += n
+    limits.step(mut budget)?
+    Ok(written)
 }
 
 fn pax_header(mut out: Bytes, key: Bytes, size: u64) {
@@ -220,26 +238,19 @@ fn write_headers(
             return Error(EntryLimit)
         }
         let metadata = file(b"PaxHeader", pax_len, Time(seconds: 0, nanos: 0))
-        if 512 > caps.input_bytes - written {
-            return Error(InputLimit)
-        }
-        list.append(mut out, make_header(metadata.name, b"", 120, pax_len, b"", metadata, 0))
-        written += 512
-        limits.step(mut budget)?
-        if pax_len > caps.input_bytes - written {
-            return Error(InputLimit)
-        }
-        list.append(mut out, pax)
-        written += pax_len
-        limits.step(mut budget)?
+        written = append_step(
+            mut out,
+            mut written,
+            caps,
+            mut budget,
+            make_header(metadata.name, b"", 120, pax_len, b"", metadata, 0),
+        )?
+        written = append_step(mut out, mut written, caps, mut budget, pax)?
         let pad = padding(pax_len)
         if pad != 0 {
-            if pad > caps.input_bytes - written {
-                return Error(InputLimit)
-            }
-            list.fill(mut out, pad, 0)
-            written += pad
-            limits.step(mut budget)?
+            let mut zeros: Bytes = list.with_capacity(pad)
+            list.fill(mut zeros, pad, 0)
+            written = append_step(mut out, mut written, caps, mut budget, zeros)?
         }
     }
     let marker: u8 = match m.kind {
@@ -247,12 +258,13 @@ fn write_headers(
         Folder => 53,
         SymbolicLink => 50,
     }
-    if 512 > caps.input_bytes - written {
-        return Error(InputLimit)
-    }
-    list.append(mut out, make_header(name, prefix, marker, size, link_name, m, seconds))
-    written += 512
-    limits.step(mut budget)?
+    written = append_step(
+        mut out,
+        mut written,
+        caps,
+        mut budget,
+        make_header(name, prefix, marker, size, link_name, m, seconds),
+    )?
     Ok(())
 }
 
@@ -294,30 +306,19 @@ fn write_members(
             if list.len(data) != n {
                 return Error(Truncated)
             }
-            if n > caps.input_bytes - written {
-                return Error(InputLimit)
-            }
-            list.append(mut out, data)
-            written += n
-            limits.step(mut budget)?
+            written = append_step(mut out, mut written, caps, mut budget, data)?
             at += n
         }
         let pad = padding(m.size)
         if pad != 0 {
-            if pad > caps.input_bytes - written {
-                return Error(InputLimit)
-            }
-            list.fill(mut out, pad, 0)
-            written += pad
-            limits.step(mut budget)?
+            let mut zeros: Bytes = list.with_capacity(pad)
+            list.fill(mut zeros, pad, 0)
+            written = append_step(mut out, mut written, caps, mut budget, zeros)?
         }
     }
-    if 1024 > caps.input_bytes - written {
-        return Error(InputLimit)
-    }
-    list.fill(mut out, 1024, 0)
-    written += 1024
-    limits.step(mut budget)?
+    let mut zeros: Bytes = list.with_capacity(1024)
+    list.fill(mut zeros, 1024, 0)
+    written = append_step(mut out, mut written, caps, mut budget, zeros)?
     Ok(written)
 }
 
