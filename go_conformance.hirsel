@@ -37,6 +37,36 @@ fn go_tar_adversarial() -> Result[(), ()] waits {
         tar_result(go_tar_symlink_abs(), caps) == Error(UnsafeLink),
         "TAR /etc/passwd symlink must refuse UnsafeLink",
     )
+    for size in [1u64, 500u64, 32769u64] {
+        let mut data = raw_header(b"f", 48, size)
+        list.append(mut data, repeat(b"x", size))
+        let end = 512 + size + (512 - size % 512)
+        list.append(mut data, repeat(b"\x00", 512 - size % 512 + 1024))
+        check(tar_result(data, caps) == Ok(()), "TAR body with NUL padding must be read")
+        for at in [512 + size, end - 1] {
+            data[at] = 1
+            check(tar_result(data, caps) == Error(Invalid), "TAR body padding must be NUL")
+            data[at] = 0
+        }
+    }
+    // A text field holds only NULs after its first one: name, link name, owners and prefix.
+    let fields = [
+        (1u64, 100u64),
+        (157u64, 257u64),
+        (265u64, 297u64),
+        (297u64, 329u64),
+        (345u64, 500u64),
+    ]
+    for (nul, end) in fields {
+        for at in nul + 1 .. end {
+            let mut data = raw_header(b"f", 48, 0)
+            data[at] = b'x'
+            let sum = list.sum_bytes(data) - list.sum_bytes(list.slice(data, 148, 156)) + 8 * 32
+            put_octal(mut data, 148, sum)
+            list.append(mut data, repeat(b"\x00", 1024))
+            check(tar_result(data, caps) == Error(Invalid), "TAR text after a NUL")
+        }
+    }
     Ok(())
 }
 
