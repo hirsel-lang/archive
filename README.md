@@ -1,10 +1,13 @@
 # Archive
 
 `tar.reader` opens immutable input without copying body bytes. Repeated `tar.next`
-calls each return a validated member, and `tar.body` borrows that member's bytes from
-the input. A body's range is checked before its member is returned, the NUL padding
-after it by the following `tar.next`. `tar.stream` applies the same checks to a source
-of contiguous ranges and emits a member followed by chunks of its contents.
+calls each return a validated borrowed `tar.Entry`. Its text fields point into the
+input or the reader's reusable PAX storage and cannot be kept across the next call.
+`tar.body` borrows the last member's bytes from the input. A body's range is checked
+before its entry is returned, with NUL padding checked by the following `tar.next`.
+`tar.stream` applies the same parser to contiguous source ranges and invokes one
+callback for entries. Body chunks are reported through the same entry callback in its
+`data` view field.
 
 `tar.write` sorts names by unsigned byte order. For each range of a body it calls
 `source` with the member's index in the original input list, the offset, the length and
