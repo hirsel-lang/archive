@@ -238,6 +238,11 @@ fn extraction_policy() -> Result[(), ()] waits {
         check(safe_extract.safe_path(path, 8) == Error(UnsafePath), "unsafe name")
     }
     check(safe_extract.safe_path(b"./a//b/.", 2) == Ok(b"a/b"), "normalize")
+    check(safe_extract.safe_path(b"./a", 1) == Ok(b"a"), "dot does not count")
+    check(
+        safe_extract.safe_path(b"a/b/c\\d", 1) == Error(DepthLimit),
+        "depth precedes a later forbidden byte",
+    )
     check(safe_extract.safe_path(b"a/b", 1) == Error(DepthLimit), "component limit")
     let mut state = safe_extract
         .new(safe_extract.ExtractLimits(entries: 5, total_bytes: 9, ratio: 3, depth: 8))

@@ -35,8 +35,41 @@ pub fn safe_path(name: Bytes, depth: u64) -> Result[Bytes, limits.Error] {
     if n == 0 || name[0] == 47 {
         return Error(UnsafePath)
     }
-    let mut path: Bytes = list.new()
+    let mut changed = name[n - 1] == 47
+    let mut kept = 0u64
     let mut start = 0u64
+    while start < n {
+        let end = match list.find_byte4(name, start, n, b'/', 0, 92, b':') {
+            Some(at) if name[at] == b'/' => at,
+            Some(_) => return Error(UnsafePath),
+            None => n,
+        }
+        if start == end {
+            changed = true
+        } else if end - start == 1 && name[start] == b'.' {
+            changed = true
+        } else {
+            if name[end - 1] == b'.' || name[end - 1] == b' ' {
+                return Error(UnsafePath)
+            }
+            kept += 1
+            if kept > depth {
+                return Error(DepthLimit)
+            }
+        }
+        if end == n {
+            break
+        }
+        start = end + 1
+    }
+    if kept == 0 {
+        return Error(UnsafePath)
+    }
+    if !changed {
+        return Ok(clone(name))
+    }
+    let mut path: Bytes = list.with_capacity(n)
+    start = 0
     while start < n {
         let end = component(name, start)
         let part = list.slice(name, start, end)
@@ -48,7 +81,6 @@ pub fn safe_path(name: Bytes, depth: u64) -> Result[Bytes, limits.Error] {
         }
         start = end + 1
     }
-    limits.path(path, depth)?
     Ok(take path)
 }
 
