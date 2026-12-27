@@ -6,8 +6,8 @@ input or the reader's reusable PAX storage and cannot be kept across the next ca
 `tar.body` borrows the last member's bytes from the input. A body's range is checked
 before its entry is returned, with NUL padding checked by the following `tar.next`.
 `tar.stream` applies the same parser to contiguous source ranges and invokes one
-callback for entries. Body chunks are reported through the same entry callback in its
-`data` view field.
+callback for headers and a second callback for body chunks. A body view ends when
+the data callback returns.
 
 `tar.write` sorts names by unsigned byte order. For each range of a body it calls
 `source` with the member's index in the original input list, the offset, the length and

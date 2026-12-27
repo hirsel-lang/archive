@@ -431,7 +431,7 @@ fn name_order(members: List[Member]) -> NameOrder {
     for i in 0u64 .. count {
         // A path holds no NUL, so a short name can be filled up with them and still sorts first.
         let name = view members[i].name
-        if i != 0 && list.compare_bytes(members[i - 1].name, name) == Greater {
+        if already_ordered && i != 0 && list.compare_bytes(members[i - 1].name, name) == Greater {
             already_ordered = false
         }
         let word = limits.short_word(name, skip, order.min(list.len(name) - skip, 8))

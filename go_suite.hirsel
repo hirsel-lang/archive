@@ -459,10 +459,22 @@ fn bodies(heads: List[Got], starts: List[u64], all: Bytes) -> List[Got] {
     rows
 }
 
+fn tar_bodies(heads: List[Got], all: Bytes) -> List[Got] {
+    let mut rows: List[Got] = list.new()
+    let mut at = 0u64
+    for head in heads {
+        let stop = at + head.size
+        let mut g = clone(head)
+        g.body = clone(list.slice(all, at, stop))
+        list.push(mut rows, take g)
+        at = stop
+    }
+    rows
+}
+
 fn gather_tar(data: Bytes) -> Result[List[Got], limits.Error] waits {
     let mut heads: List[Got] = list.new()
-    let mut starts: List[u64] = list.new()
-    let mut all: Bytes = list.new()
+    let mut chunks: List[Bytes] = list.new()
     tar.stream(
         list.len(data),
         limits.defaults(),
@@ -471,28 +483,30 @@ fn gather_tar(data: Bytes) -> Result[List[Got], limits.Error] waits {
             range(data, at, n)
         },
         scoped fn(m: tar.Entry) -> Result[(), limits.Error] {
-            match m.data {
-                Some(chunk) => list.append(mut all, chunk),
-                None() => {
-                    list.push(mut starts, list.len(all))
-                    list.push(
-                        mut heads,
-                        Got(
-                            name: clone(m.name),
-                            kind: m.kind,
-                            size: m.size,
-                            seconds: m.mtime.seconds,
-                            nanos: m.mtime.nanos,
-                            link: clone(m.link_name),
-                            body: list.new(),
-                        ),
-                    )
-                },
-            }
+            list.push(
+                mut heads,
+                Got(
+                    name: clone(m.name),
+                    kind: m.kind,
+                    size: m.size,
+                    seconds: m.mtime.seconds,
+                    nanos: m.mtime.nanos,
+                    link: clone(m.link_name),
+                    body: list.new(),
+                ),
+            )
+            Ok(())
+        },
+        scoped fn(chunk: View[Bytes]) -> Result[(), limits.Error] {
+            list.push(mut chunks, clone(chunk))
             Ok(())
         },
     )?
-    Ok(bodies(heads, starts, all))
+    let mut all: Bytes = list.new()
+    for chunk in chunks {
+        list.append(mut all, chunk)
+    }
+    Ok(tar_bodies(heads, all))
 }
 
 fn gather_zip(data: Bytes) -> Result[List[Got], limits.Error] waits {

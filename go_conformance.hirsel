@@ -11,6 +11,9 @@ fn tar_result(data: Bytes, caps: limits.Limits) -> Result[(), limits.Error] wait
         scoped fn(_member: tar.Entry) -> Result[(), limits.Error] {
             Ok(())
         },
+        scoped fn(_chunk: View[Bytes]) -> Result[(), limits.Error] {
+            Ok(())
+        },
     )
 }
 

@@ -32,8 +32,6 @@ pub scoped type Entry {
     uname: View[Bytes],
     gname: View[Bytes],
     mtime: Time,
-    // `None` for a header returned by `next`, `Some` for a body chunk from `stream`.
-    data: Option[View[Bytes]],
 }
 
 type Span {
@@ -513,6 +511,35 @@ fn pax_records(
     Ok(())
 }
 
+// Retain only the global text values that are still in force. A global header can
+// replace one value many times, so compact after parsing it as well as before the
+// next header. The temporary old and new buffers are bounded by the current header
+// and the values in force, rather than by the complete archive history.
+fn compact_global(mut r: Reader) {
+    let old = clone(r.global_scratch)
+    list.clear(mut r.global_scratch)
+    let path = match r.walk.global.path {
+        Some(Some(span)) => {
+            let start = list.len(r.global_scratch)
+            list.append(mut r.global_scratch, list.slice(old, span.start, span.end))
+            Some(Some(Span(start: start, end: list.len(r.global_scratch))))
+        },
+        Some(None()) => Some(None()),
+        None() => None(),
+    }
+    let link_name = match r.walk.global.link_name {
+        Some(Some(span)) => {
+            let start = list.len(r.global_scratch)
+            list.append(mut r.global_scratch, list.slice(old, span.start, span.end))
+            Some(Some(Span(start: start, end: list.len(r.global_scratch))))
+        },
+        Some(None()) => Some(None()),
+        None() => None(),
+    }
+    r.walk.global.path = path
+    r.walk.global.link_name = link_name
+}
+
 fn preferred[T: plain](value: Option[Option[T]], global: Option[Option[T]], fallback: T) -> T {
     let selected = match value {
         Some(local) => local,
@@ -661,7 +688,6 @@ fn member(mut r: Reader, plain: bool, n: Numbers) -> Result[Option[Entry], limit
         uname: view uname,
         gname: view gname,
         mtime: mtime,
-        data: None(),
     )))
 }
 
@@ -738,18 +764,7 @@ fn feed_body(mut w: Walk, clean: bool) -> Result[(), limits.Error] {
 }
 
 // Read the range `want` asked for, unless it is a body. A header may complete a member.
-fn feed(mut r: Reader) -> Result[Option[Entry], limits.Error] in r {
-    let n: u64 = if r.streaming {
-        list.len(r.stream_data)
-    } else {
-        match r.walk.part {
-            Header | SecondZero => 512,
-            LocalRecords | GlobalRecords => r.walk.left,
-            Padding => padding(r.walk.at),
-            Trailer => order.min(r.walk.size - r.walk.at, CHUNK),
-            Body | Done => 0,
-        }
-    }
+fn feed(mut r: Reader, n: u64) -> Result[Option[Entry], limits.Error] in r {
     let data = if r.streaming {
         view r.stream_data
     } else {
@@ -782,6 +797,7 @@ fn feed(mut r: Reader) -> Result[Option[Entry], limits.Error] in r {
         },
         GlobalRecords => {
             pax_records(mut r.walk.global, data, mut r.global_scratch, mut r.walk.budget)?
+            compact_global(mut r)
             r.walk.shared = true
             r.walk.part = after_records(r.walk)
         },
@@ -872,7 +888,7 @@ pub fn next(mut r: Reader) -> Result[Option[Entry], limits.Error] in r {
             let body = order.min(r.walk.left, CHUNK)
             feed_body(mut r.walk, zeros(list.slice(data, body, n)))?
         } else {
-            let got = feed(mut r)
+            let got = feed(mut r, n)
             if let Ok(None()) = got {
                 continue
             }
@@ -901,6 +917,7 @@ pub fn stream(
     depth: u64,
     source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
     receive: scoped fn(Entry) -> Result[(), limits.Error] waits,
+    receive_data: scoped fn(View[Bytes]) -> Result[(), limits.Error] waits,
 ) -> Result[(), limits.Error] waits {
     let empty: Bytes = list.new()
     let mut r = Reader(
@@ -920,23 +937,11 @@ pub fn stream(
             let body = order.min(r.walk.left, CHUNK)
             let clean = zeros(list.slice(data, body, n))
             list.truncate(mut data, body)
-            receive(Entry(
-                name: view list.slice(data, 0, 0),
-                kind: Regular,
-                size: 0,
-                link_name: view list.slice(data, 0, 0),
-                mode: 0,
-                uid: 0,
-                gid: 0,
-                uname: view list.slice(data, 0, 0),
-                gname: view list.slice(data, 0, 0),
-                mtime: Time(seconds: 0, nanos: 0),
-                data: Some(view data),
-            ))?
+            receive_data(view data)?
             feed_body(mut r.walk, clean)?
         } else {
             r.stream_data = take data
-            if let Some(m) = feed(mut r)? {
+            if let Some(m) = feed(mut r, n)? {
                 receive(m)?
             }
         }
