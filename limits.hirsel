@@ -68,11 +68,19 @@ pub fn new_budget(limits: Limits, size: u64, depth: u64) -> Result[Budget, Error
 }
 
 pub fn step(mut budget: Budget) -> Result[(), Error] {
-    if budget.steps_left == 0 {
+    if !spend(mut budget) {
         return Error(StepLimit)
     }
-    budget.steps_left -= 1
     Ok(())
+}
+
+// Take one step, or return false if none is left.
+pkg fn spend(mut budget: Budget) -> bool {
+    if budget.steps_left == 0 {
+        return false
+    }
+    budget.steps_left -= 1
+    true
 }
 
 pub fn entry(mut budget: Budget, size: u64) -> Result[(), Error] {
@@ -97,32 +105,88 @@ pub fn ratio(size: u64, packed: u64, max: u64) -> Result[(), Error] {
     Ok(())
 }
 
+// The n bytes from at, at most eight, as a little-endian number.
+pkg fn short_word(data: Bytes, at: u64, n: u64) -> u64 {
+    if n == 8 {
+        return list.word_le(data, at)
+    }
+    let mut lo = 0u64
+    if n >= 4 {
+        lo = int.widen(list.word_le::[u32](data, at))
+        lo |= int.widen(list.word_le::[u32](data, at + n - 4)) << int.truncate(8 * (n - 4))
+    } else {
+        for i in 0u64 .. n {
+            lo |= int.widen(data[at + i]) << int.truncate(8 * i)
+        }
+    }
+    lo
+}
+
+// The n bytes from at, at most sixteen, filled up with NULs.
+fn short_lanes(data: Bytes, at: u64, n: u64) -> Simd[u8, 16] {
+    if n == 16 {
+        return list.lanes(data, at)
+    }
+    let mut words: Simd[u64, 2] = simd.splat(0)
+    if n > 8 {
+        words = simd.from([short_word(data, at, 8), short_word(data, at + 8, n - 8)])
+    } else {
+        words = simd.from([short_word(data, at, n), 0])
+    }
+    simd.cast(words)
+}
+
 /// Path components are byte-exact. Reject drive and stream specifiers as
 /// well as components Win32 would turn into parent-directory references.
 pub fn path(name: Bytes, max_depth: u64) -> Result[(), Error] {
     let n = list.len(name)
-    if n == 0 || name[0] == 47 {
+    if n == 0 || name[0] == b'/' {
         return Error(UnsafePath)
     }
-    let mut start = 0u64
     let mut depth = 0u64
-    while start < n {
-        let end = match list.find_byte4(name, start, n, b'/', 0, 92, b':') {
-            Some(at) if name[at] == b'/' => at,
-            Some(_) => return Error(UnsafePath),
-            None => n,
+    // Whether a slash at the start of this chunk would close a component that may not end there.
+    let mut closed = 0u64
+    let mut at = 0u64
+    while at < n {
+        let k = order.min(n - at, 16)
+        let v = short_lanes(name, at, k)
+        let slash: u64 = simd.bitmask(simd.eq(v, simd.splat(b'/')))
+        // A component may not end in a dot or a space.
+        let soft: u64 = simd.bitmask(simd.eq(v, simd.splat(b'.')) | simd.eq(v, simd.splat(b' ')))
+        let bad: u64 = simd.bitmask(
+            simd.eq(v, simd.splat(0)) | simd.eq(v, simd.splat(92)) | simd.eq(v, simd.splat(b':')),
+        )
+        let wrong = (bad & ((1 << k) - 1)) | (slash & (((slash | soft) << 1) | closed))
+        if wrong != 0 {
+            // Components before the wrong one may already be too many.
+            depth += int.widen(int.count_ones(slash & (wrong - 1) & ~wrong))
+            return Error(
+                if depth > max_depth {
+                    DepthLimit
+                } else {
+                    UnsafePath
+                },
+            )
         }
-        if start == end || name[end - 1] == b'.' || name[end - 1] == b' ' {
-            return Error(UnsafePath)
-        }
+        depth += int.widen(int.count_ones(slash))
+        closed = ((slash | soft) >> (k - 1)) & 1
+        at += k
+    }
+    let last = name[n - 1]
+    if last == b'.' || last == b' ' {
+        return Error(
+            if depth > max_depth {
+                DepthLimit
+            } else {
+                UnsafePath
+            },
+        )
+    }
+    if last != b'/' {
         depth += 1
-        if depth > max_depth {
-            return Error(DepthLimit)
-        }
-        if end == n {
-            break
-        }
-        start = end + 1
+    }
+    if depth > max_depth {
+        return Error(DepthLimit)
     }
     Ok(())
 }

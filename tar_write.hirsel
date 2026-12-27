@@ -14,64 +14,40 @@ pub fn file(take name: Bytes, size: u64, mtime: Time) -> Member {
         uname: list.new(),
         gname: list.new(),
         mtime: mtime,
-        body_offset: 0,
     )
 }
 
-fn put_octal(mut block: Bytes, at: u64, width: u64, value: u64) {
-    let mut rest = value
-    let mut i = at + width - 1
-    while i > at {
-        i -= 1
-        block[i] = b'0' + int.narrow(rest & 7)
-        rest >>= 3
-    }
+// Eight octal digits in wire order.
+fn octal_digits(value: u64) -> u64 {
+    let fours = ((value >> 12) & 0xfff) | ((value & 0xfff) << 32)
+    let pairs = ((fours >> 6) & 0x0000003f0000003f) | ((fours & 0x0000003f0000003f) << 16)
+    let ones = ((pairs >> 3) & 0x0007000700070007) | ((pairs & 0x0007000700070007) << 8)
+    ones | DIGITS
 }
 
-fn make_header(
-    name: Bytes,
-    prefix: Bytes,
-    marker: u8,
-    size: u64,
-    link_name: Bytes,
-    m: Member,
-    seconds: u64,
-) -> Bytes {
-    let mut block: Bytes = list.with_capacity(512)
-    list.fill(mut block, 512, 0)
-    list.copy_from_slice(mut block, 0, name)
-    list.copy_from_slice(mut block, 345, prefix)
-    list.copy_from_slice(mut block, 157, link_name)
-    list.copy_from_slice(mut block, 257, b"ustar\x0000")
-    list.copy_from_slice(mut block, 265, m.uname)
-    list.copy_from_slice(mut block, 297, m.gname)
-    put_octal(mut block, 100, 8, m.mode)
-    put_octal(mut block, 108, 8, m.uid)
-    put_octal(mut block, 116, 8, m.gid)
-    put_octal(mut block, 124, 12, size)
-    put_octal(mut block, 136, 12, seconds)
-    block[156] = marker
-    let sum = header_sum(block)
-    put_octal(mut block, 148, 7, sum)
-    block[155] = 32
-    take block
+// Output is gathered in blocks of this size. A body range of at least half goes to the sink as
+// it is.
+const FILL: u64 = 32768
+
+// The finished part of the archive waits in buffer[0 .. used].
+type Fill {
+    buffer: Bytes,
+    used: u64,
+    // Bytes that input_bytes still allows.
+    room: u64,
+    budget: limits.Budget,
 }
 
-fn append_step(
-    mut out: Bytes,
-    mut written: u64,
-    caps: limits.Limits,
-    mut budget: limits.Budget,
-    data: Bytes,
-) -> Result[u64, limits.Error] {
-    let n = list.len(data)
-    if n > caps.input_bytes - written {
+// Charge n bytes and one step.
+fn admit(mut f: Fill, n: u64) -> Result[(), limits.Error] {
+    if n > f.room {
         return Error(InputLimit)
     }
-    list.append(mut out, data)
-    written += n
-    limits.step(mut budget)?
-    Ok(written)
+    if !limits.spend(mut f.budget) {
+        return Error(StepLimit)
+    }
+    f.room -= n
+    Ok(())
 }
 
 fn pax_header(mut out: Bytes, key: Bytes, size: u64) {
@@ -190,15 +166,166 @@ fn validate_member(m: Member, caps: limits.Limits) -> Result[(), limits.Error] {
     Ok(())
 }
 
-fn write_headers(
+// Pass on what is gathered, so that the next bytes fit.
+fn flush(
+    mut f: Fill,
+    sink: scoped fn(Bytes) -> Result[(), limits.Error] waits,
+) -> Result[(), limits.Error] waits {
+    if f.used != 0 {
+        sink(list.slice(f.buffer, 0, f.used))?
+        f.used = 0
+    }
+    Ok(())
+}
+
+fn put(
+    mut f: Fill,
+    data: Bytes,
+    sink: scoped fn(Bytes) -> Result[(), limits.Error] waits,
+) -> Result[(), limits.Error] waits {
+    let n = list.len(data)
+    admit(mut f, n)?
+    let direct = n >= FILL / 2
+    if direct || n > FILL - f.used {
+        flush(mut f, sink)?
+        if direct {
+            return sink(data)
+        }
+    }
+    list.copy_from_slice(mut f.buffer, f.used, data)
+    f.used += n
+    Ok(())
+}
+
+// n is at most two blocks.
+fn put_zeros(
+    mut f: Fill,
+    n: u64,
+    sink: scoped fn(Bytes) -> Result[(), limits.Error] waits,
+) -> Result[(), limits.Error] waits {
+    if n != 0 {
+        admit(mut f, n)?
+        if n > FILL - f.used {
+            flush(mut f, sink)?
+        }
+        list.fill_slice(mut f.buffer, f.used, n, 0)
+        f.used += n
+    }
+    Ok(())
+}
+
+// The fields of a header that do not come from the member as they are.
+scoped type Fields {
+    name: View[Bytes],
+    prefix: View[Bytes],
+    link_name: View[Bytes],
+    marker: u8,
+    size: u64,
+    seconds: u64,
+}
+
+fn put_header(
+    mut f: Fill,
+    m: Member,
+    x: Fields,
+    sink: scoped fn(Bytes) -> Result[(), limits.Error] waits,
+) -> Result[(), limits.Error] waits {
+    admit(mut f, 512)?
+    if 512 > FILL - f.used {
+        flush(mut f, sink)?
+    }
+    let at = f.used
+    f.used += 512
+    list.fill_slice(mut f.buffer, at, 512, 0)
+    list.copy_from_slice(mut f.buffer, at, x.name)
+    let mode = octal_digits(m.mode) >> 8
+    let uid = octal_digits(m.uid) >> 8
+    let gid = octal_digits(m.gid) >> 8
+    // Eleven digits and a NUL: the first eight digits, then the last three.
+    let size = octal_digits(x.size >> 9)
+    let size_end = (octal_digits(x.size) >> 40) & 0xffffff
+    let seconds = octal_digits(x.seconds >> 9)
+    let seconds_end = (octal_digits(x.seconds) >> 40) & 0xffffff
+    list.set_word_le(mut f.buffer, at + 100, mode)
+    list.set_word_le(mut f.buffer, at + 108, uid)
+    list.set_word_le(mut f.buffer, at + 116, gid)
+    list.set_word_le(mut f.buffer, at + 124, size)
+    list.set_word_le(mut f.buffer, at + 132, size_end | (seconds << 32))
+    list.set_word_le(mut f.buffer, at + 140, (seconds >> 32) | (seconds_end << 32))
+    f.buffer[at + 156] = x.marker
+    list.set_word_le(mut f.buffer, at + 257, USTAR)
+    // Summing the words is faster than reading back what was just written.
+    let pairs = byte_pairs(mode)
+        + byte_pairs(uid)
+        + byte_pairs(gid)
+        + byte_pairs(size)
+        + byte_pairs(size_end)
+        + byte_pairs(seconds)
+        + byte_pairs(seconds_end)
+        + byte_pairs(USTAR)
+    let mut sum = list.sum_bytes(x.name) + pair_sum(pairs) + int.widen(x.marker) + 8 * 32
+    if list.len(x.link_name) + list.len(m.uname) + list.len(m.gname) + list.len(x.prefix) != 0 {
+        list.copy_from_slice(mut f.buffer, at + 157, x.link_name)
+        list.copy_from_slice(mut f.buffer, at + 265, m.uname)
+        list.copy_from_slice(mut f.buffer, at + 297, m.gname)
+        list.copy_from_slice(mut f.buffer, at + 345, x.prefix)
+        sum += list.sum_bytes(x.link_name)
+            + list.sum_bytes(m.uname)
+            + list.sum_bytes(m.gname)
+            + list.sum_bytes(x.prefix)
+    }
+    // The checksum is six digits, a NUL and a space.
+    list.set_word_le(mut f.buffer, at + 148, (octal_digits(sum) >> 16) | (0x20 << 56))
+    Ok(())
+}
+
+fn put_member(
+    mut f: Fill,
     m: Member,
     caps: limits.Limits,
-    mut written: u64,
-    mut budget: limits.Budget,
-    mut out: Bytes,
+    sink: scoped fn(Bytes) -> Result[(), limits.Error] waits,
+) -> Result[(), limits.Error] waits {
+    let marker: u8 = match m.kind {
+        Regular => b'0',
+        Folder => b'5',
+        SymbolicLink => b'2',
+    }
+    let n = list.len(m.name)
+    let split = ustar_split(m.name)
+    let timed = m.mtime.nanos == 0 && m.mtime.seconds >= 0 && m.mtime.seconds <= 0x1ffffffff
+    if split == None() || list.len(m.link_name) > 100 || m.size > OCTAL_11 || !timed {
+        return put_extended(mut f, m, marker, split, timed, caps, sink)
+    }
+    let (prefix, start) = match split {
+        Some(at) if at != 0 => (at, at + 1),
+        None | Some(_) => (0u64, 0u64),
+    }
+    put_header(
+        mut f,
+        m,
+        Fields(
+            name: list.slice(m.name, start, n),
+            prefix: list.slice(m.name, 0, prefix),
+            link_name: view m.link_name,
+            marker: marker,
+            size: m.size,
+            seconds: int.narrow(m.mtime.seconds),
+        ),
+        sink,
+    )
+}
+
+// A header whose name, link, size or time needs PAX records before it.
+fn put_extended(
+    mut f: Fill,
+    m: Member,
+    marker: u8,
+    split: Option[u64],
+    timed: bool,
+    caps: limits.Limits,
+    sink: scoped fn(Bytes) -> Result[(), limits.Error] waits,
 ) -> Result[(), limits.Error] waits {
     let mut pax: Bytes = list.new()
-    let split = ustar_split(m.name)
     let (prefix, name): (Bytes, Bytes) = match split {
         Some(0) => (b"", clone(m.name)),
         Some(
@@ -224,112 +351,180 @@ fn write_headers(
     } else {
         m.size
     }
-    let seconds: u64 = if m.mtime.seconds < 0
-        || m.mtime.seconds > 0x1ffffffff
-        || m.mtime.nanos != 0 {
+    let seconds: u64 = if timed {
+        int.narrow(m.mtime.seconds)
+    } else {
         pax_time_record(mut pax, m.mtime)
         0
-    } else {
-        int.narrow(m.mtime.seconds)
     }
     let pax_len = list.len(pax)
-    if pax_len != 0 {
-        if pax_len > caps.entry_bytes || pax_len > OCTAL_11 {
-            return Error(EntryLimit)
-        }
-        let metadata = file(b"PaxHeader", pax_len, Time(seconds: 0, nanos: 0))
-        written = append_step(
-            mut out,
-            mut written,
-            caps,
-            mut budget,
-            make_header(metadata.name, b"", 120, pax_len, b"", metadata, 0),
-        )?
-        written = append_step(mut out, mut written, caps, mut budget, pax)?
-        let pad = padding(pax_len)
-        if pad != 0 {
-            let mut zeros: Bytes = list.with_capacity(pad)
-            list.fill(mut zeros, pad, 0)
-            written = append_step(mut out, mut written, caps, mut budget, zeros)?
-        }
+    if pax_len > caps.entry_bytes || pax_len > OCTAL_11 {
+        return Error(EntryLimit)
     }
-    let marker: u8 = match m.kind {
-        Regular => 48,
-        Folder => 53,
-        SymbolicLink => 50,
-    }
-    written = append_step(
-        mut out,
-        mut written,
-        caps,
-        mut budget,
-        make_header(name, prefix, marker, size, link_name, m, seconds),
+    let empty: Bytes = list.new()
+    let title: Bytes = b"PaxHeader"
+    put_header(
+        mut f,
+        file(list.new(), pax_len, Time(seconds: 0, nanos: 0)),
+        Fields(
+            name: view title,
+            prefix: view empty,
+            link_name: view empty,
+            marker: b'x',
+            size: pax_len,
+            seconds: 0,
+        ),
+        sink,
     )?
-    Ok(())
+    put(mut f, pax, sink)?
+    put_zeros(mut f, padding(pax_len), sink)?
+    put_header(
+        mut f,
+        m,
+        Fields(
+            name: view name,
+            prefix: view prefix,
+            link_name: view link_name,
+            marker: marker,
+            size: size,
+            seconds: seconds,
+        ),
+        sink,
+    )
 }
 
-fn write_members(
-    members: List[Member],
-    caps: limits.Limits,
-    mut budget: limits.Budget,
-    source: scoped fn(u64, u64, u64) -> Result[Bytes, limits.Error] waits,
-    mut out: Bytes,
-) -> Result[u64, limits.Error] waits {
-    if list.len(members) > caps.entries {
-        return Error(CountLimit)
+// Members in lexical order of their names. Each place is a member index below as many of the
+// name's first bits as fit.
+type NameOrder {
+    places: List[u64],
+    // Width of the index.
+    bits: u64,
+}
+
+fn place(names: NameOrder, i: u64) -> u64 {
+    names.places[i] & ((1 << names.bits) - 1)
+}
+
+fn same_key(names: NameOrder, i: u64, j: u64) -> bool {
+    names.places[i] >> names.bits == names.places[j] >> names.bits
+}
+
+fn name_order(members: List[Member]) -> NameOrder {
+    let count = list.len(members)
+    let bits: u64 = 64 - int.widen(int.leading_zeros(count))
+    let mut sorted = NameOrder(places: list.filled(count, 0), bits: bits)
+    if count == 0 {
+        return take sorted
     }
-    let mut indices: List[u64] = list.with_capacity(list.len(members))
-    for i in 0u64 .. list.len(members) {
-        let m = view members[i]
-        validate_member(m, caps)?
-        limits.entry(mut budget, m.size)?
-        list.push(mut indices, i)
+    // Every name shares its first `skip` bytes, so they say nothing about order.
+    let first = view members[0].name
+    let mut skip = list.len(first)
+    for m in members {
+        while skip != 0
+            && (
+                list.len(m.name) < skip || list.slice(m.name, 0, skip) != list.slice(first, 0, skip)
+            ) {
+            skip -= 1
+        }
+    }
+    for i in 0u64 .. count {
+        // A path holds no NUL, so a short name can be filled up with them and still sorts first.
+        let name = view members[i].name
+        let word = limits.short_word(name, skip, order.min(list.len(name) - skip, 8))
+        sorted.places[i] = ((int.swap_bytes(word) >> bits) << bits) | i
     }
     list.sort_stable(
-        mut indices,
-        scoped fn(a: u64, b: u64) -> Order {
-            list.compare_bytes(members[a].name, members[b].name)
+        mut sorted.places,
+        fn(a: u64, b: u64) -> Order {
+            order.compare(a, b)
         },
     )
-    let mut written = 0u64
-    for i in 0u64 .. list.len(indices) {
-        let id = indices[i]
-        let m = view members[id]
-        if i > 0 && m.name == members[indices[i - 1]].name {
-            return Error(Invalid)
+    // Names that agree in these bits still need a full comparison.
+    let mask = (1 << bits) - 1
+    let mut lo = 0u64
+    while lo < count {
+        let mut hi = lo + 1
+        while hi < count && same_key(sorted, lo, hi) {
+            hi += 1
         }
-        write_headers(m, caps, mut written, mut budget, mut out)?
-        let mut at = 0u64
-        while at < m.size {
-            let n = order.min(m.size - at, CHUNK)
-            let data = source(id, at, n)?
-            if list.len(data) != n {
-                return Error(Truncated)
-            }
-            written = append_step(mut out, mut written, caps, mut budget, data)?
-            at += n
+        if hi - lo > 1 {
+            let mut run: List[u64] = clone(list.slice(sorted.places, lo, hi))
+            list.sort_stable(
+                mut run,
+                scoped fn(a: u64, b: u64) -> Order {
+                    list.compare_bytes(members[a & mask].name, members[b & mask].name)
+                },
+            )
+            list.copy_from_slice(mut sorted.places, lo, run)
         }
-        let pad = padding(m.size)
-        if pad != 0 {
-            let mut zeros: Bytes = list.with_capacity(pad)
-            list.fill(mut zeros, pad, 0)
-            written = append_step(mut out, mut written, caps, mut budget, zeros)?
-        }
+        lo = hi
     }
-    let mut zeros: Bytes = list.with_capacity(1024)
-    list.fill(mut zeros, 1024, 0)
-    written = append_step(mut out, mut written, caps, mut budget, zeros)?
-    Ok(written)
+    take sorted
 }
 
-/// Emit members in lexical name order, with caller-supplied time and ownership.
-/// Source receives the original member index and the requested body range.
+/// Write members in lexical name order, with caller-supplied time and ownership, and return the
+/// size of the archive. Output reaches sink in order, in pieces that are only lent to it.
+/// For each body range, source gets the original member index, the offset and length of the
+/// range, and a function to call once with exactly those bytes. An error can leave part of an
+/// archive in the sink.
 pub fn write(
     members: List[Member],
     caps: limits.Limits,
-    source: scoped fn(u64, u64, u64) -> Result[Bytes, limits.Error] waits,
-    mut out: Bytes,
+    source: scoped fn(
+        u64,
+        u64,
+        u64,
+        scoped fn(Bytes) -> Result[(), limits.Error] waits,
+    ) -> Result[(), limits.Error] waits,
+    sink: scoped fn(Bytes) -> Result[(), limits.Error] waits,
 ) -> Result[u64, limits.Error] waits {
     let mut budget = limits.new_budget(caps, 0, 0)?
-    write_members(members, caps, mut budget, source, mut out)
+    if list.len(members) > caps.entries {
+        return Error(CountLimit)
+    }
+    for m in members {
+        validate_member(m, caps)?
+        limits.entry(mut budget, m.size)?
+    }
+    let names = name_order(members)
+    let mut f = Fill(
+        buffer: list.filled(FILL, 0),
+        used: 0,
+        room: caps.input_bytes,
+        budget: take budget,
+    )
+    for i in 0u64 .. list.len(names.places) {
+        let id = place(names, i)
+        let m = view members[id]
+        if i > 0 && same_key(names, i - 1, i) && m.name == members[place(names, i - 1)].name {
+            return Error(Invalid)
+        }
+        put_member(mut f, m, caps, sink)?
+        let mut at = 0u64
+        while at < m.size {
+            let n = order.min(m.size - at, CHUNK)
+            let mut given = false
+            source(
+                id,
+                at,
+                n,
+                scoped fn(data: Bytes) -> Result[(), limits.Error] waits {
+                    if given || list.len(data) != n {
+                        return Error(Truncated)
+                    }
+                    put(mut f, data, sink)?
+                    given = true
+                    Ok(())
+                },
+            )?
+            if !given {
+                return Error(Truncated)
+            }
+            at += n
+        }
+        put_zeros(mut f, padding(m.size), sink)?
+    }
+    put_zeros(mut f, 1024, sink)?
+    sink(list.slice(f.buffer, 0, f.used))?
+    Ok(caps.input_bytes - f.room)
 }

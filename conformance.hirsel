@@ -22,15 +22,23 @@ fn written_tar(reverse: bool) -> Bytes waits {
         .unwrap(tar.write(
         members,
         limits.defaults(),
-        scoped fn(index: u64, at: u64, n: u64) -> Result[Bytes, limits.Error] {
+        scoped fn(
+            index: u64,
+            at: u64,
+            n: u64,
+            put: scoped fn(Bytes) -> Result[(), limits.Error] waits,
+        ) -> Result[(), limits.Error] waits {
             let data: Bytes = if (index == 0) != reverse {
                 fixture_text()
             } else {
                 b"long name\n"
             }
-            Ok(clone(list.slice(data, at, at + n)))
+            put(list.slice(data, at, at + n))
         },
-        mut output,
+        scoped fn(data: Bytes) -> Result[(), limits.Error] {
+            list.append(mut output, data)
+            Ok(())
+        },
     ))
     check(size == list.len(output), "TAR writer byte count")
     take output

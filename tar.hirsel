@@ -17,7 +17,6 @@ pub type Member {
     uname: Bytes,
     gname: Bytes,
     mtime: Time,
-    body_offset: u64,
 }
 
 pub type Event = TarEntry(Member) | TarData(Bytes)
@@ -29,18 +28,39 @@ type Pax {
     mtime: Option[Option[Time]],
 }
 
-/// A checked cursor over one immutable TAR input. `next` validates and advances
-/// over a complete member, while `body_offset` points into the caller's bytes.
-pub opaque scoped type Reader {
-    data: View[Bytes],
+// One parser for every kind of input. `want` checks and charges the next range, and `feed`
+// reads its bytes, so a cursor can lend them and a stream can fetch them.
+type Walk {
     size: u64,
-    caps: limits.Limits,
-    budget: limits.Budget,
     at: u64,
+    entry_bytes: u64,
+    depth: u64,
+    budget: limits.Budget,
+    part: Part,
+    // Bytes of the current body that are not read yet.
+    left: u64,
     pax: Pax,
     global: Pax,
+    // A local extended header waits for its member.
     pending: bool,
-    done: bool,
+    // Some global extended header came before.
+    shared: bool,
+}
+
+type Part: key =
+    Header
+    | SecondZero
+    | Trailer
+    | LocalRecords
+    | GlobalRecords
+    | Padding
+    | Body
+    | Done
+
+/// A cursor over one immutable TAR input.
+pub opaque scoped type Reader {
+    data: View[Bytes],
+    walk: Walk,
 }
 
 fn empty_pax() -> Pax {
@@ -99,22 +119,6 @@ fn zeros(data: Bytes) -> bool {
     true
 }
 
-// Whether the link name (157..257) and the name prefix (345..500) are both all NUL.
-fn no_link_or_prefix(block: Bytes) -> bool {
-    let a: Simd[u8, 32] = list.lanes(block, 157)
-    let b: Simd[u8, 32] = list.lanes(block, 189)
-    let c: Simd[u8, 32] = list.lanes(block, 221)
-    let d: Simd[u8, 32] = list.lanes(block, 225)
-    let e: Simd[u8, 32] = list.lanes(block, 345)
-    let f: Simd[u8, 32] = list.lanes(block, 377)
-    let g: Simd[u8, 32] = list.lanes(block, 409)
-    let h: Simd[u8, 32] = list.lanes(block, 441)
-    let i: Simd[u8, 32] = list.lanes(block, 468)
-    let any = ((a | b) | (c | d)) | ((e | f) | (g | h)) | i
-    let zero: Simd[u8, 32] = simd.splat(0)
-    simd.bitmask(simd.eq(any, zero)) == 0xffffffff
-}
-
 fn field_end(block: Bytes, start: u64, width: u64) -> Result[u64, limits.Error] {
     let end = start + width
     if block[start] == 0 {
@@ -161,46 +165,103 @@ fn field(block: Bytes, start: u64, width: u64) -> Result[Bytes, limits.Error] {
     Ok(clone(list.slice(block, start, end)))
 }
 
-// The value of eight octal digits in wire order.
-fn octal_word(word: u64) -> u64 {
-    let ones = word & 0x0707070707070707
-    let pairs = ((ones & 0x0007000700070007) << 3) | ((ones >> 8) & 0x0007000700070007)
-    let fours = ((pairs & 0x0000003f0000003f) << 6) | ((pairs >> 16) & 0x0000003f0000003f)
-    ((fours & 0xfff) << 12) | (fours >> 32)
-}
-
 const DIGITS: u64 = 0x3030303030303030
 
-const NOT_DIGIT: u64 = 0xf8f8f8f8f8f8f8f8
-
-// Writers fill a field with digits and one closing NUL or space. Other layouts take the
-// byte loop in octal, which also decides every refusal.
-fn octal8(block: Bytes, start: u64) -> Result[u64, limits.Error] {
-    let word: u64 = list.word_le(block, start)
-    let digits = (word << 8) | 0x30
-    if digits & NOT_DIGIT == DIGITS && (word >> 56) & 0xdf == 0 {
-        return Ok(octal_word(digits))
-    }
-    // Checksums have six digits, a NUL and a space.
-    let short = (word << 16) | 0x3030
-    if short & NOT_DIGIT == DIGITS && word >> 48 == 0x2000 {
-        return Ok(octal_word(short))
-    }
-    octal(block, start, 8)
+// Whether the masked bits of a word hold what they should. Zero means yes.
+fn odd_bits(word: u64, mask: u64, want: u64) -> u64 {
+    (word & mask) ^ want
 }
 
-fn octal12(block: Bytes, start: u64) -> Result[u64, limits.Error] {
-    let head: u64 = list.word_le(block, start)
-    let tail: u64 = list.word_le(block, start + 4)
-    let high = (head << 32) | 0x30303030
-    let low = (tail << 8) | 0x30
-    if high & NOT_DIGIT == DIGITS && low & NOT_DIGIT == DIGITS && (tail >> 56) & 0xdf == 0 {
-        return Ok((octal_word(high) << 21) | octal_word(low))
-    }
-    octal(block, start, 12)
+// The number fields of a header, bytes 100 to 156.
+type Numbers {
+    mode: u64,
+    uid: u64,
+    gid: u64,
+    size: u64,
+    seconds: u64,
+    sum: u64,
+    // Which fields hold no number: bit k for the field at byte 100 + 8 k.
+    bad: u64,
 }
 
-fn octal(block: Bytes, start: u64, width: u64) -> Result[u64, limits.Error] {
+fn header_numbers(block: Bytes) -> Numbers {
+    let mode: u64 = list.word_le(block, 100)
+    let uid: u64 = list.word_le(block, 108)
+    let gid: u64 = list.word_le(block, 116)
+    let size: u64 = list.word_le(block, 124)
+    // The last four bytes of the size and the first four of the time.
+    let middle: u64 = list.word_le(block, 132)
+    let seconds: u64 = list.word_le(block, 140)
+    let sum: u64 = list.word_le(block, 148)
+    // The usual layout is digits and one closing NUL or space, but six digits, a NUL and a space
+    // for the checksum. Octal digits agree with 0x30 in the bits of 0xf8, and NUL with a space in
+    // those of 0xdf.
+    let seven = 0xdff8f8f8f8f8f8f8u64
+    let digits = 0x0030303030303030u64
+    let odd = (odd_bits(mode, seven, digits) | odd_bits(uid, seven, digits))
+        | (odd_bits(gid, seven, digits) | odd_bits(seconds, seven, digits))
+        | (
+            odd_bits(size, 0xf8f8f8f8f8f8f8f8, DIGITS)
+                | odd_bits(middle, 0xf8f8f8f8dff8f8f8, 0x3030303000303030)
+        )
+        | odd_bits(sum, 0xfffff8f8f8f8f8f8, 0x2000303030303030)
+    if odd != 0 {
+        return loose_numbers(block)
+    }
+    // Eight digits at a time, each closing byte as a digit 0: first pairs, then fours.
+    let low: Simd[u8, 16] = simd.splat(7)
+    let by8: Simd[i8, 16] = simd.cast((simd.splat(0x0108) : Simd[u16, 8]))
+    let by64: Simd[i16, 8] = simd.cast((simd.splat(0x00010040) : Simd[u32, 4]))
+    let a: Simd[u8, 16] = list.lanes(block, 100)
+    let b: Simd[u8, 16] = list.lanes(block, 116)
+    let c: Simd[u8, 16] = list.lanes(block, 132)
+    let d: Simd[u64, 2] = simd.splat(sum)
+    let e: Simd[u8, 16] = simd.cast(d)
+    let a4: Simd[u64, 2] = simd.cast(simd.madd_i16(simd.madd_saturating_u8_i8(a & low, by8), by64))
+    let b4: Simd[u64, 2] = simd.cast(simd.madd_i16(simd.madd_saturating_u8_i8(b & low, by8), by64))
+    let c4: Simd[u64, 2] = simd.cast(simd.madd_i16(simd.madd_saturating_u8_i8(c & low, by8), by64))
+    let e4: Simd[u64, 2] = simd.cast(simd.madd_i16(simd.madd_saturating_u8_i8(e & low, by8), by64))
+    let mut eights: Inline[u64, 8] = [0; 8]
+    inline.set_lanes(mut eights, 0, a4)
+    inline.set_lanes(mut eights, 2, b4)
+    inline.set_lanes(mut eights, 4, c4)
+    inline.set_lanes(mut eights, 6, e4)
+    let middle8 = fours(eights[4])
+    Numbers(
+        mode: fours(eights[0]) >> 3,
+        uid: fours(eights[1]) >> 3,
+        gid: fours(eights[2]) >> 3,
+        size: ((fours(eights[3]) << 12) | (middle8 >> 12)) >> 3,
+        seconds: (((middle8 & 0xfff) << 24) | fours(eights[5])) >> 3,
+        sum: fours(eights[6]) >> 6,
+        bad: 0,
+    )
+}
+
+// Join two groups of four octal digits, the first in the low half.
+fn fours(pair: u64) -> u64 {
+    ((pair & 0xfff) << 12) | (pair >> 32)
+}
+
+// header_numbers for every other layout.
+fn loose_numbers(block: Bytes) -> Numbers {
+    let mut bad = 0u64
+    Numbers(
+        mode: octal(block, 100, 8, mut bad),
+        uid: octal(block, 108, 8, mut bad),
+        gid: octal(block, 116, 8, mut bad),
+        size: octal(block, 124, 12, mut bad),
+        seconds: octal(block, 136, 12, mut bad),
+        sum: octal(block, 148, 8, mut bad),
+        bad: bad,
+    )
+}
+
+const BAD_SIZE: u64 = 8
+
+const BAD_SUM: u64 = 64
+
+fn octal(block: Bytes, start: u64, width: u64, mut bad: u64) -> u64 {
     let mut at = start
     let end = start + width
     while at < end && block[at] == 32 {
@@ -213,26 +274,72 @@ fn octal(block: Bytes, start: u64, width: u64) -> Result[u64, limits.Error] {
     }
     while at < end {
         if block[at] != 0 && block[at] != 32 {
-            return Error(Invalid)
+            bad |= 1 << int.truncate((start - 100) / 8)
         }
         at += 1
     }
-    Ok(number)
+    number
 }
 
-fn header_sum(block: Bytes) -> u64 {
-    // The eight checksum bytes count as spaces, regardless of their contents.
-    list.sum_bytes(block) + 8 * 32 - list.sum_bytes(list.slice(block, 148, 156))
+// The magic ustar, a NUL and version 00.
+const USTAR: u64 = 0x3030007261747375
+
+// All ones at the link name, the owner names and the name prefix, which a plain file or folder
+// leaves zero.
+fn extra_text() -> FrozenBytes {
+    let mut mask: Bytes = list.new()
+    for at in 0u64 .. 512 {
+        let extra = (at >= 157 && at < 257) || (at >= 265 && at < 329) || (at >= 345 && at < 500)
+        list.push(
+            mut mask,
+            if extra {
+                255
+            } else {
+                0
+            },
+        )
+    }
+    bytebuf.freeze(take mask)
 }
 
-fn check_header(block: Bytes) -> Result[(), limits.Error] {
-    if header_sum(block) != octal8(block, 148)? {
-        return Error(Checksum)
+const EXTRA: FrozenBytes = extra_text()
+
+// The sums of the four pairs of neighbouring bytes, each in 16 bits.
+fn byte_pairs(word: u64) -> u64 {
+    (word & 0x00ff00ff00ff00ff) + ((word >> 8) & 0x00ff00ff00ff00ff)
+}
+
+// The sum of four 16-bit parts, if it fits in 16 bits.
+fn pair_sum(pairs: u64) -> u64 {
+    int.wrapping_mul(pairs, 0x0001000100010001) >> 48
+}
+
+// What one pass over a header finds.
+type Scan {
+    // Where the eight checksum bytes count as spaces.
+    sum: u64,
+    // Whether there is no link name (157..257), owner name (265..329) or name prefix (345..500).
+    plain: bool,
+}
+
+fn scan_header(block: Bytes) -> Scan {
+    let zero: Simd[u8, 32] = simd.splat(0)
+    let mut total: Simd[u64, 4] = simd.splat(0)
+    let mut any: Simd[u8, 32] = simd.splat(0)
+    let extra = bytebuf.as_bytes(EXTRA)
+    let mut at = 0u64
+    while at < 512 {
+        let v: Simd[u8, 32] = list.lanes(block, at)
+        let text: Simd[u8, 32] = list.lanes(extra, at)
+        total = simd.wrapping_add(total, simd.sad_u8(v, zero))
+        any = any | (v & text)
+        at += 32
     }
-    if list.slice(block, 257, 265) != b"ustar\x0000" {
-        return Error(Unsupported)
-    }
-    Ok(())
+    let stored = pair_sum(byte_pairs(list.word_le(block, 148)))
+    let mut sums: Inline[u64, 4] = [0; 4]
+    inline.set_lanes(mut sums, 0, total)
+    let sum = sums[0] + sums[1] + sums[2] + sums[3]
+    Scan(sum: sum + 8 * 32 - stored, plain: simd.bitmask(simd.eq(any, zero)) == 0xffffffff)
 }
 
 fn decimal(data: Bytes, lo: u64, hi: u64, max: u64) -> Result[u64, limits.Error] {
@@ -400,32 +507,49 @@ fn preferred_bytes(
     }
 }
 
-fn member(block: Bytes, pax: Pax, global: Pax, max_depth: u64) -> Result[Member, limits.Error] {
-    let plain = no_link_or_prefix(block)
+fn header_name(block: Bytes, plain: bool) -> Result[Bytes, limits.Error] {
     let prefix = if plain {
         0
     } else {
         field_end(block, 345, 155)? - 345
     }
     let end = name_end(block)?
-    let name = if prefix == 0 {
-        clone(list.slice(block, 0, end))
-    } else {
-        let mut joined: Bytes = list.with_capacity(prefix + end + 1)
-        list.append(mut joined, list.slice(block, 345, 345 + prefix))
-        list.push(mut joined, b'/')
-        list.append(mut joined, list.slice(block, 0, end))
-        take joined
+    if prefix == 0 {
+        return Ok(clone(list.slice(block, 0, end)))
     }
-    let actual = preferred_bytes(pax.path, global.path, take name)
-    limits.path(actual, max_depth)?
-    let size = preferred(pax.size, global.size, octal12(block, 124)?)
-    let own_link = if plain {
+    let mut joined: Bytes = list.with_capacity(prefix + end + 1)
+    list.append(mut joined, list.slice(block, 345, 345 + prefix))
+    list.push(mut joined, b'/')
+    list.append(mut joined, list.slice(block, 0, end))
+    Ok(take joined)
+}
+
+// Take the member that a header with a good checksum describes.
+fn member(
+    mut w: Walk,
+    block: Bytes,
+    plain: bool,
+    n: Numbers,
+) -> Result[Option[Member], limits.Error] {
+    let extended = w.pending || w.shared
+    let mut name = header_name(block, plain)?
+    if extended {
+        name = preferred_bytes(w.pax.path, w.global.path, take name)
+    }
+    limits.path(name, w.depth)?
+    if n.bad & BAD_SIZE != 0 {
+        return Error(Invalid)
+    }
+    let mut size = n.size
+    let mut link_name: Bytes = if plain {
         list.new()
     } else {
         field(block, 157, 100)?
     }
-    let link_name = preferred_bytes(pax.link_name, global.link_name, take own_link)
+    if extended {
+        size = preferred(w.pax.size, w.global.size, size)
+        link_name = preferred_bytes(w.pax.link_name, w.global.link_name, take link_name)
+    }
     let kind: limits.Kind = match block[156] {
         0 => Regular,
         48 => Regular,
@@ -433,289 +557,251 @@ fn member(block: Bytes, pax: Pax, global: Pax, max_depth: u64) -> Result[Member,
         50 => SymbolicLink,
         _ => return Error(Unsupported),
     }
-    if list.len(actual) != 0 && actual[list.len(actual) - 1] == 47 && kind != Folder {
+    if name[list.len(name) - 1] == 47 && kind != Folder {
         return Error(UnsafePath)
     }
     if kind == SymbolicLink {
-        limits.link(link_name, max_depth)?
+        limits.link(link_name, w.depth)?
     } else if list.len(link_name) != 0 {
         return Error(Invalid)
     }
-    if kind != Regular && size != 0 {
+    if kind != Regular && size != 0 || n.bad != 0 {
         return Error(Invalid)
     }
-    let seconds: i64 = int.narrow(octal12(block, 136)?)
-    let mtime = preferred(pax.mtime, global.mtime, Time(seconds: seconds, nanos: 0))
-    let unowned = zeros(list.slice(block, 265, 329))
-    Ok(Member(
-        name: take actual,
+    let mut mtime = Time(seconds: int.narrow(n.seconds), nanos: 0)
+    if extended {
+        mtime = preferred(w.pax.mtime, w.global.mtime, mtime)
+    }
+    let uname: Bytes = if plain {
+        list.new()
+    } else {
+        field(block, 265, 32)?
+    }
+    let gname: Bytes = if plain {
+        list.new()
+    } else {
+        field(block, 297, 32)?
+    }
+    if w.pending {
+        w.pax = empty_pax()
+        w.pending = false
+    }
+    let left = w.size - w.at
+    if size > left || padding(size) > left - size {
+        return Error(Truncated)
+    }
+    limits.entry(mut w.budget, size)?
+    if size != 0 {
+        w.left = size
+        w.part = Body
+    }
+    Ok(Some(Member(
+        name: take name,
         kind: kind,
         size: size,
         link_name: take link_name,
-        mode: octal8(block, 100)?,
-        uid: octal8(block, 108)?,
-        gid: octal8(block, 116)?,
-        uname: if unowned {
-            list.new()
-        } else {
-            field(block, 265, 32)?
-        },
-        gname: if unowned {
-            list.new()
-        } else {
-            field(block, 297, 32)?
-        },
+        mode: n.mode,
+        uid: n.uid,
+        gid: n.gid,
+        uname: take uname,
+        gname: take gname,
         mtime: mtime,
-        body_offset: 0,
-    ))
+    )))
 }
 
 fn padding(size: u64) -> u64 {
-    (512 - size % 512) % 512
+    int.wrapping_sub(0, size) & 511
 }
 
-/// Open an immutable TAR input without taking ownership of its body bytes.
+// Bodies and the trailer are read in ranges of at most this size, a whole number of blocks.
+const CHUNK: u64 = 32768
+
+fn new_walk(size: u64, caps: limits.Limits, depth: u64) -> Result[Walk, limits.Error] {
+    Ok(Walk(
+        size: size,
+        at: 0,
+        entry_bytes: caps.entry_bytes,
+        depth: caps.depth,
+        budget: limits.new_budget(caps, size, depth)?,
+        part: Header,
+        left: 0,
+        pax: empty_pax(),
+        global: empty_pax(),
+        pending: false,
+        shared: false,
+    ))
+}
+
+// The length of the next range, or None after the last. A body's last range includes its padding.
+fn want(mut w: Walk) -> Result[Option[u64], limits.Error] {
+    let n: u64 = match w.part {
+        Header => 512,
+        SecondZero => 512,
+        LocalRecords | GlobalRecords => w.left,
+        Padding => padding(w.at),
+        Body => {
+            let n = order.min(w.left, CHUNK)
+            n + padding(n)
+        },
+        Trailer => {
+            if w.at == w.size {
+                w.part = Done
+                return Ok(None())
+            }
+            order.min(w.size - w.at, CHUNK)
+        },
+        Done => return Ok(None()),
+    }
+    if n > w.size - w.at {
+        return Error(Truncated)
+    }
+    if !limits.spend(mut w.budget) {
+        return Error(StepLimit)
+    }
+    Ok(Some(n))
+}
+
+// Pass the body range `want` asked for. Its padding costs a step of its own.
+fn feed_body(mut w: Walk, clean: bool) -> Result[(), limits.Error] {
+    let n = order.min(w.left, CHUNK)
+    let skip = padding(n)
+    w.left -= n
+    w.at += n + skip
+    if w.left == 0 {
+        w.part = Header
+    }
+    if skip != 0 {
+        if !limits.spend(mut w.budget) {
+            return Error(StepLimit)
+        }
+        if !clean {
+            return Error(Invalid)
+        }
+    }
+    Ok(())
+}
+
+// Read the range `want` asked for, unless it is a body. A header may complete a member.
+fn feed(mut w: Walk, data: Bytes) -> Result[Option[Member], limits.Error] {
+    w.at += list.len(data)
+    match w.part {
+        Header => {
+            if zeros(data) {
+                if w.pending {
+                    return Error(Invalid)
+                }
+                w.part = SecondZero
+                return Ok(None())
+            }
+            return feed_header(mut w, data)
+        },
+        LocalRecords => {
+            // One extended header per member: readers disagree on which of several wins.
+            if w.pending {
+                return Error(Invalid)
+            }
+            pax_records(mut w.pax, data, mut w.budget)?
+            w.pending = true
+            w.part = after_records(w)
+        },
+        GlobalRecords => {
+            pax_records(mut w.global, data, mut w.budget)?
+            w.shared = true
+            w.part = after_records(w)
+        },
+        SecondZero | Trailer => {
+            if !zeros(data) {
+                return Error(Invalid)
+            }
+            w.part = Trailer
+        },
+        Padding => {
+            if !zeros(data) {
+                return Error(Invalid)
+            }
+            w.part = Header
+        },
+        Body | Done => fail("a body has no header"),
+    }
+    Ok(None())
+}
+
+fn after_records(w: Walk) -> Part {
+    if padding(w.at) == 0 {
+        Header
+    } else {
+        Padding
+    }
+}
+
+fn feed_header(mut w: Walk, block: Bytes) -> Result[Option[Member], limits.Error] {
+    let n = header_numbers(block)
+    let scan = scan_header(block)
+    if n.bad & BAD_SUM != 0 {
+        return Error(Invalid)
+    }
+    if scan.sum != n.sum {
+        return Error(Checksum)
+    }
+    if list.word_le::[u64](block, 257) != USTAR {
+        return Error(Unsupported)
+    }
+    let marker = block[156]
+    if marker == 120 || marker == 103 {
+        if n.bad & BAD_SIZE != 0 {
+            return Error(Invalid)
+        }
+        if n.size > w.entry_bytes {
+            return Error(EntryLimit)
+        }
+        w.left = n.size
+        w.part = if marker == 120 {
+            LocalRecords
+        } else {
+            GlobalRecords
+        }
+        return Ok(None())
+    }
+    member(mut w, block, scan.plain, n)
+}
+
+/// Open immutable input. Bodies stay in it, so nothing copies them.
 pub fn reader(
     data: Bytes,
     caps: limits.Limits,
     depth: u64,
 ) -> Result[Reader, limits.Error] in data {
-    let size = list.len(data)
-    let budget = limits.new_budget(caps, size, depth)?
-    Ok(Reader(
-        data: view data,
-        size: size,
-        caps: caps,
-        budget: budget,
-        at: 0,
-        pax: empty_pax(),
-        global: empty_pax(),
-        pending: false,
-        done: false,
-    ))
+    Ok(Reader(data: view data, walk: new_walk(list.len(data), caps, depth)?))
 }
 
-/// Return the next member. The member body is the range
-/// `[body_offset, body_offset + size)` in the bytes supplied to `reader`.
+/// The next member, or None after the end blocks. Checks the body before it is passed, so
+/// commit effects only once this returns None.
 pub fn next(mut r: Reader) -> Result[Option[Member], limits.Error] {
-    if r.done {
-        return Ok(None())
-    }
-    while r.at < r.size {
-        if r.size - r.at < 512 {
-            return Error(Truncated)
-        }
-        limits.step(mut r.budget)?
-        let block = list.slice(r.data, r.at, r.at + 512)
-        r.at += 512
-        if zeros(block) {
-            if r.pending {
-                return Error(Invalid)
-            }
-            if r.size - r.at < 512 {
-                return Error(Truncated)
-            }
-            limits.step(mut r.budget)?
-            let second = list.slice(r.data, r.at, r.at + 512)
-            if !zeros(second) {
-                return Error(Invalid)
-            }
-            r.at += 512
-            while r.at < r.size {
-                let count = order.min(r.size - r.at, CHUNK)
-                limits.step(mut r.budget)?
-                if !zeros(list.slice(r.data, r.at, r.at + count)) {
-                    return Error(Invalid)
-                }
-                r.at += count
-            }
-            r.done = true
-            return Ok(None())
-        }
-        check_header(block)?
-        let marker = block[156]
-        if marker == 120 || marker == 103 {
-            let record_size = octal12(block, 124)?
-            if record_size > r.caps.entry_bytes || record_size > r.size - r.at {
-                return if record_size > r.caps.entry_bytes {
-                    Error(EntryLimit)
-                } else {
-                    Error(Truncated)
-                }
-            }
-            limits.step(mut r.budget)?
-            let data = list.slice(r.data, r.at, r.at + record_size)
-            if marker == 120 {
-                if r.pending {
-                    return Error(Invalid)
-                }
-                pax_records(mut r.pax, data, mut r.budget)?
-                r.pending = true
-            } else {
-                pax_records(mut r.global, data, mut r.budget)?
-            }
-            r.at += record_size
-            let skip = padding(record_size)
-            if skip != 0 {
-                if skip > r.size - r.at {
-                    return Error(Truncated)
-                }
-                limits.step(mut r.budget)?
-                if !zeros(list.slice(r.data, r.at, r.at + skip)) {
-                    return Error(Invalid)
-                }
-                r.at += skip
-            }
-            continue
-        }
-        let mut entry = member(block, r.pax, r.global, r.caps.depth)?
-        if r.pending {
-            r.pax = empty_pax()
-            r.pending = false
-        }
-        let body = r.at
-        if entry.size > r.size - r.at {
-            return Error(Truncated)
-        }
-        if padding(entry.size) > r.size - r.at - entry.size {
-            return Error(Truncated)
-        }
-        limits.entry(mut r.budget, entry.size)?
-        let end = r.at + entry.size
-        while r.at < end {
-            let count = order.min(end - r.at, CHUNK)
-            limits.step(mut r.budget)?
-            r.at += count
-        }
-        let skip = padding(entry.size)
-        if skip != 0 {
-            limits.step(mut r.budget)?
-            if !zeros(list.slice(r.data, r.at, r.at + skip)) {
-                return Error(Invalid)
-            }
-            r.at += skip
-        }
-        entry.body_offset = body
-        return Ok(Some(take entry))
-    }
-    Error(Truncated)
-}
-
-const CHUNK: u64 = 32768
-
-fn pad(
-    mut budget: limits.Budget,
-    size: u64,
-    mut at: u64,
-    count: u64,
-    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
-) -> Result[(), limits.Error] waits {
-    let skip = padding(count)
-    if skip != 0 {
-        if !zeros(limits.fetch(mut budget, size, at, skip, source)?) {
-            return Error(Invalid)
-        }
-        at += skip
-    }
-    Ok(())
-}
-
-fn read_members(
-    size: u64,
-    caps: limits.Limits,
-    mut budget: limits.Budget,
-    emit_data: bool,
-    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
-    receive: scoped fn(Event) -> Result[(), limits.Error] waits,
-) -> Result[(), limits.Error] waits {
-    let mut at = 0u64
-    let mut pax = empty_pax()
-    let mut global = empty_pax()
-    let mut pending = false
-    while at < size {
-        let block = limits.fetch(mut budget, size, at, 512, source)?
-        at += 512
-        if zeros(block) {
-            if pending {
-                return Error(Invalid)
-            }
-            let second = limits.fetch(mut budget, size, at, 512, source)?
-            if !zeros(second) {
-                return Error(Invalid)
-            }
-            at += 512
-            while at < size {
-                let count = order.min(size - at, CHUNK)
-                if !zeros(limits.fetch(mut budget, size, at, count, source)?) {
-                    return Error(Invalid)
-                }
-                at += count
-            }
-            return Ok(())
-        }
-        check_header(block)?
-        let marker = block[156]
-        if marker == 120 || marker == 103 {
-            let record_size = octal12(block, 124)?
-            if record_size > caps.entry_bytes {
-                return Error(EntryLimit)
-            }
-            let data = limits.fetch(mut budget, size, at, record_size, source)?
-            if marker == 120 {
-                // One extended header per member: readers disagree on which of several wins.
-                if pending {
-                    return Error(Invalid)
-                }
-                pax_records(mut pax, data, mut budget)?
-                pending = true
-            } else {
-                pax_records(mut global, data, mut budget)?
-            }
-            at += record_size
-            pad(mut budget, size, mut at, record_size, source)?
+    while let Some(n) = want(mut r.walk)? {
+        let at = r.walk.at
+        let data = list.slice(r.data, at, at + n)
+        if r.walk.part == Body {
+            let body = order.min(r.walk.left, CHUNK)
+            feed_body(mut r.walk, zeros(list.slice(data, body, n)))?
         } else {
-            let entry = member(block, pax, global, caps.depth)?
-            if pending {
-                pax = empty_pax()
-                pending = false
+            let got = feed(mut r.walk, data)
+            if let Ok(None()) = got {
+                continue
             }
-            let count = entry.size
-            if count > size - at || padding(count) > size - at - count {
-                return Error(Truncated)
-            }
-            limits.entry(mut budget, count)?
-            receive(TarEntry(take entry))?
-            let end = at + count
-            while at < end {
-                let chunk = order.min(end - at, CHUNK)
-                if emit_data {
-                    // CHUNK is a whole number of blocks, so the padding fits in the last chunk.
-                    let skip = padding(chunk)
-                    let mut data = limits.fetch(mut budget, size, at, chunk + skip, source)?
-                    let clean = zeros(list.slice(data, chunk, chunk + skip))
-                    list.truncate(mut data, chunk)
-                    receive(TarData(take data))?
-                    if skip != 0 {
-                        limits.step(mut budget)?
-                        if !clean {
-                            return Error(Invalid)
-                        }
-                    }
-                    at += skip
-                } else {
-                    if at > end || chunk > end - at {
-                        return Error(Truncated)
-                    }
-                    limits.step(mut budget)?
-                }
-                at += chunk
-            }
-            if !emit_data {
-                pad(mut budget, size, mut at, count, source)?
-            }
+            return take got
         }
     }
-    Error(Truncated)
+    Ok(None())
+}
+
+/// The body of the member that `next` returned last, borrowed from the input.
+pub fn body(r: Reader) -> View[Bytes] in source(r) {
+    let n = if r.walk.part == Body {
+        r.walk.left
+    } else {
+        0
+    }
+    list.slice(r.data, r.walk.at, r.walk.at + n)
 }
 
 /// Read source ranges in increasing order and emit a header followed by body chunks.
@@ -728,18 +814,21 @@ pub fn stream(
     source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
     receive: scoped fn(Event) -> Result[(), limits.Error] waits,
 ) -> Result[(), limits.Error] waits {
-    let mut budget = limits.new_budget(caps, size, depth)?
-    read_members(size, caps, mut budget, true, source, receive)
-}
-
-pkg fn inspect(
-    data: Bytes,
-    caps: limits.Limits,
-    receive: scoped fn(Member) -> Result[(), limits.Error] waits,
-) -> Result[(), limits.Error] waits {
-    let mut r = reader(data, caps, 0)?
-    while let Some(m) = next(mut r)? {
-        receive(m)?
+    let mut w = new_walk(size, caps, depth)?
+    while let Some(n) = want(mut w)? {
+        let mut data = source(w.at, n)?
+        if list.len(data) != n {
+            return Error(Truncated)
+        }
+        if w.part == Body {
+            let body = order.min(w.left, CHUNK)
+            let clean = zeros(list.slice(data, body, n))
+            list.truncate(mut data, body)
+            receive(TarData(take data))?
+            feed_body(mut w, clean)?
+        } else if let Some(m) = feed(mut w, data)? {
+            receive(TarEntry(take m))?
+        }
     }
     Ok(())
 }

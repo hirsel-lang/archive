@@ -36,8 +36,15 @@ fn tar_hot_path_differential() -> Result[(), String] {
         }
     }
 
-    for width in [8u64, 12u64] {
-        // Seven or eleven digits and a terminator, with one byte replaced.
+    for field in 0u64 .. 5 {
+        // Seven or eleven digits and a terminator, with one byte replaced. The other fields hold
+        // usual numbers.
+        let start = [100u64, 108u64, 116u64, 124u64, 136u64][field]
+        let width = if field < 3 {
+            8u64
+        } else {
+            12u64
+        }
         let digits: Bytes = list.slice(b"12345670123", 0, width - 1)
         let mut whole = 0u64
         for digit in digits {
@@ -65,13 +72,21 @@ fn tar_hot_path_differential() -> Result[(), String] {
                 } else {
                     Error(limits.Invalid)
                 }
-                let got = if width == 8 {
-                    octal8(data, 0)
+                let mut block: Bytes = list.filled(512, 0)
+                list.copy_from_slice(
+                    mut block,
+                    100,
+                    b"0000644\x000000000\x000000000\x0000000000000\x0000000000000\x00000000\x00 ",
+                )
+                list.copy_from_slice(mut block, start, data)
+                let n = header_numbers(block)
+                let got = if n.bad == 0 {
+                    Ok([n.mode, n.uid, n.gid, n.size, n.seconds][field])
                 } else {
-                    octal12(data, 0)
+                    Error(limits.Invalid)
                 }
                 if got != want {
-                    return Error("byte \(value) at \(at) of a \(width)-byte number")
+                    return Error("byte \(value) at \(at) of the number at \(start)")
                 }
             }
         }

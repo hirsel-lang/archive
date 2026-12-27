@@ -1,12 +1,19 @@
 # Archive
 
-`tar.reader` opens immutable input without taking ownership of its body bytes.
-Repeated `tar.next` calls validate one member and advance over its body. The
-returned member has `body_offset`, so callers slice the original input directly.
-`tar.stream` requests contiguous ranges and emits a member followed by chunks of
-its contents. `tar.write` sorts names by unsigned byte order and requests each
-member's data by its index in the original input list. `tar.file` sets mode 0644,
-zero ownership and empty owner names. Supply the mtime explicitly. The reader
+`tar.reader` opens immutable input without copying body bytes. Repeated `tar.next`
+calls each return a validated member, and `tar.body` borrows that member's bytes from
+the input. A body's range is checked before its member is returned, the NUL padding
+after it by the following `tar.next`. `tar.stream` applies the same checks to a source
+of contiguous ranges and emits a member followed by chunks of its contents.
+
+`tar.write` sorts names by unsigned byte order. For each range of a body it calls
+`source` with the member's index in the original input list, the offset, the length and
+a function that takes exactly those bytes. Output goes to `sink` in order, gathered in
+pieces of up to 32 KiB that are only lent for the call. A body range or extended header
+of at least 16 KiB goes to `sink` directly. The writer never holds the whole archive, and it
+returns the archive's size. An error can leave part of an archive in the sink.
+
+`tar.file` sets mode 0644, zero ownership and empty owner names. Supply the mtime explicitly. The reader
 and writer accept USTAR and PAX path, linkpath, size and nanosecond mtime.
 The reader applies PAX global headers as POSIX does, and a global record with
 an empty value deletes that keyword. GNU and V7 headers and sparse members
