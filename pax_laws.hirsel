@@ -59,15 +59,15 @@ fn tar_hot_path_differential() -> Result[(), String] {
     }
     match parsed.path {
         Some(Some(value)) if value == b"alpha" => (),
-        _ => return Error("PAX path value changed"),
+        None | Some(None | Some(..)) => return Error("PAX path value changed"),
     }
     match parsed.size {
         Some(Some(value)) if value == 42 => (),
-        _ => return Error("PAX size value changed"),
+        None | Some(None | Some(..)) => return Error("PAX size value changed"),
     }
     match parsed.mtime {
         Some(Some(value)) if value.seconds == -2 && value.nanos == 750000000 => (),
-        _ => return Error("PAX time value changed"),
+        None | Some(None | Some(..)) => return Error("PAX time value changed"),
     }
     Ok(())
 }

@@ -388,7 +388,26 @@ fn zip64_golden(d: Dir, path: String) -> Result[(), String] waits {
         Error(EntryLimit) => !over,
         Error(TotalLimit) => !over,
         Error(RatioLimit) => !over,
-        _ => false,
+        Ok(..)
+            | Error(
+                limits.Truncated
+                    | limits.Invalid
+                    | limits.Missing
+                    | limits.NameConflict(..)
+                    | limits.Unsupported
+                    | limits.UnsafePath
+                    | limits.UnsafeLink
+                    | limits.Checksum
+                    | limits.Overlap
+                    | limits.InputLimit
+                    | limits.EntryLimit
+                    | limits.TotalLimit
+                    | limits.CountLimit
+                    | limits.RatioLimit
+                    | limits.DepthLimit
+                    | limits.StepLimit
+                    | limits.WindowLimit,
+            ) => false,
     }
     if !refused {
         return Error("\(path): not refused by the default caps")
@@ -641,7 +660,7 @@ fn covered(d: Dir) -> Result[(), String] waits {
         }
         let is_file = match entry.kind {
             File => true,
-            _ => false,
+            Directory | Symlink | Other => false,
         }
         if !is_file || entry.name == "go/LICENSE" {
             continue
@@ -774,7 +793,7 @@ fn go_tar_truncation(suite: Dir) -> Result[(), String] waits {
             Ok(n) => c.go == Eof(n),
             Error(e) => match c.go {
                 HeaderError => e == Invalid || e == Checksum,
-                _ => true,
+                conformance.Eof(..) | conformance.UnexpectedEof => true,
             },
         }
         if !consistent {

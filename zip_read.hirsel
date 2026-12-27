@@ -557,14 +557,29 @@ fn decompress(
             ) {
                 Ok(info) => info,
                 Error(TooLarge()) => return Error(clone(over_limit)),
-                Error(_) => return Error(Invalid),
+                Error(
+                    std.flate.Truncated
+                        | std.flate.Corrupt(..)
+                        | std.flate.Header
+                        | std.flate.Checksum
+                        | std.flate.TrailingData(..),
+                ) => return Error(Invalid),
             }
         } else if let Some(mut d) = zstd {
             match std.zstd.decode_step(mut d, mut piece, input, lo, list.len(input)) {
                 Ok(info) => info,
                 Error(TooLarge()) => return Error(clone(over_limit)),
                 Error(WindowTooLarge(_)) => return Error(WindowLimit),
-                Error(_) => return Error(Invalid),
+                Error(
+                    std.zstd.Truncated
+                        | std.zstd.BadMagic
+                        | std.zstd.ReservedBit
+                        | std.zstd.Corrupt
+                        | std.zstd.BlockOversize
+                        | std.zstd.Checksum
+                        | std.zstd.ContentSize
+                        | std.zstd.TrailingData(..),
+                ) => return Error(Invalid),
             }
         } else {
             return Error(Unsupported)

@@ -133,7 +133,23 @@ pub fn link(target: Bytes, max_depth: u64) -> Result[(), Error] {
     }
     match path(target, max_depth) {
         Error(UnsafePath) => Error(UnsafeLink),
-        answer => answer,
+        Ok(value) => Ok(value),
+        Error(Truncated) => Error(Truncated),
+        Error(Invalid) => Error(Invalid),
+        Error(Missing) => Error(Missing),
+        Error(NameConflict(path)) => Error(NameConflict(path)),
+        Error(Unsupported) => Error(Unsupported),
+        Error(UnsafeLink) => Error(UnsafeLink),
+        Error(Checksum) => Error(Checksum),
+        Error(Overlap) => Error(Overlap),
+        Error(InputLimit) => Error(InputLimit),
+        Error(EntryLimit) => Error(EntryLimit),
+        Error(TotalLimit) => Error(TotalLimit),
+        Error(CountLimit) => Error(CountLimit),
+        Error(RatioLimit) => Error(RatioLimit),
+        Error(DepthLimit) => Error(DepthLimit),
+        Error(StepLimit) => Error(StepLimit),
+        Error(WindowLimit) => Error(WindowLimit),
     }
 }
 

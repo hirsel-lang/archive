@@ -494,7 +494,29 @@ fn go_tar_numbers() -> Result[(), String] waits {
                 }
             },
             (Error(Invalid), None()) => {},
-            _ => return Error("row \(i) has the wrong outcome"),
+            (
+                Ok(..)
+                    | Error(
+                        limits.Truncated
+                            | limits.Invalid
+                            | limits.Missing
+                            | limits.NameConflict(..)
+                            | limits.Unsupported
+                            | limits.UnsafePath
+                            | limits.UnsafeLink
+                            | limits.Checksum
+                            | limits.Overlap
+                            | limits.InputLimit
+                            | limits.EntryLimit
+                            | limits.TotalLimit
+                            | limits.CountLimit
+                            | limits.RatioLimit
+                            | limits.DepthLimit
+                            | limits.StepLimit
+                            | limits.WindowLimit,
+                    ),
+                _
+            ) => return Error("row \(i) has the wrong outcome"),
         }
     }
     Ok(())

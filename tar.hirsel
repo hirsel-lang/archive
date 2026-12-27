@@ -260,7 +260,7 @@ fn preferred_bytes(
         Some(None()) => take fallback,
         None() => match global {
             Some(Some(x)) => clone(x),
-            _ => take fallback,
+            None | Some(None | Some(..)) => take fallback,
         },
     }
 }

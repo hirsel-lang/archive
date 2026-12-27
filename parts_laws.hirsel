@@ -183,7 +183,10 @@ fn zip_selected_go(suite: Dir) -> Result[(), String] waits {
                     return Error("\(r.path) accepted")
                 }
             },
-            _ => return Error("\(r.path) unclassified"),
+            conformance.Posix(..)
+                | conformance.Unterminated(..)
+                | conformance.Oracle
+                | conformance.Skipped(..) => return Error("\(r.path) unclassified"),
         }
     }
     Ok(())
