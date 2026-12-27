@@ -62,7 +62,11 @@ fn field_end(block: Bytes, start: u64, width: u64) -> Result[u64, limits.Error] 
 }
 
 fn field(block: Bytes, start: u64, width: u64) -> Result[Bytes, limits.Error] {
-    Ok(clone(list.slice(block, start, field_end(block, start, width)?)))
+    let end = field_end(block, start, width)?
+    if end == start {
+        return Ok([])
+    }
+    Ok(clone(list.slice(block, start, end)))
 }
 
 fn octal(block: Bytes, start: u64, width: u64) -> Result[u64, limits.Error] {
