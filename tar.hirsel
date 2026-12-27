@@ -19,11 +19,33 @@ pub type Member {
     mtime: Time,
 }
 
-pub type Event = TarEntry(Member) | TarData(Bytes)
+// Metadata lent by a reader. Text fields point into the input or the reader's
+// reusable PAX/join buffer and cannot outlive the next call to `next`.
+pub scoped type Entry {
+    name: View[Bytes],
+    kind: limits.Kind,
+    size: u64,
+    link_name: View[Bytes],
+    mode: u64,
+    uid: u64,
+    gid: u64,
+    uname: View[Bytes],
+    gname: View[Bytes],
+    mtime: Time,
+    // `None` for a header returned by `next`, `Some` for a body chunk from `stream`.
+    data: Option[View[Bytes]],
+}
+
+type Span {
+    start: u64,
+    end: u64,
+}
+
+type Source = Header(Span) | Scratch(Span) | Global(Span)
 
 type Pax {
-    path: Option[Option[Bytes]],
-    link_name: Option[Option[Bytes]],
+    path: Option[Option[Span]],
+    link_name: Option[Option[Span]],
     size: Option[Option[u64]],
     mtime: Option[Option[Time]],
 }
@@ -60,7 +82,11 @@ type Part: key =
 /// A cursor over one immutable TAR input.
 pub opaque scoped type Reader {
     data: View[Bytes],
+    stream_data: Bytes,
+    streaming: bool,
     walk: Walk,
+    scratch: Bytes,
+    global_scratch: Bytes,
 }
 
 fn empty_pax() -> Pax {
@@ -408,7 +434,12 @@ fn pax_time(data: Bytes, lo: u64, hi: u64) -> Result[Time, limits.Error] {
     Ok(Time(seconds: -seconds, nanos: 0))
 }
 
-fn pax_records(mut pax: Pax, data: Bytes, mut budget: limits.Budget) -> Result[(), limits.Error] {
+fn pax_records(
+    mut pax: Pax,
+    data: Bytes,
+    mut storage: Bytes,
+    mut budget: limits.Budget,
+) -> Result[(), limits.Error] {
     let end = list.len(data)
     let mut at = 0u64
     while at < end {
@@ -442,7 +473,9 @@ fn pax_records(mut pax: Pax, data: Bytes, mut budget: limits.Budget) -> Result[(
                 if lo == newline {
                     None()
                 } else {
-                    Some(clone(list.slice(data, lo, newline)))
+                    let start = list.len(storage)
+                    list.append(mut storage, list.slice(data, lo, newline))
+                    Some(Span(start: start, end: list.len(storage)))
                 },
             )
         } else if key == b"linkpath" {
@@ -450,7 +483,9 @@ fn pax_records(mut pax: Pax, data: Bytes, mut budget: limits.Budget) -> Result[(
                 if lo == newline {
                     None()
                 } else {
-                    Some(clone(list.slice(data, lo, newline)))
+                    let start = list.len(storage)
+                    list.append(mut storage, list.slice(data, lo, newline))
+                    Some(Span(start: start, end: list.len(storage)))
                 },
             )
         } else if key == b"size" {
@@ -492,63 +527,84 @@ fn preferred[T: plain](value: Option[Option[T]], global: Option[Option[T]], fall
     }
 }
 
-fn preferred_bytes(
-    value: Option[Option[Bytes]],
-    global: Option[Option[Bytes]],
-    take fallback: Bytes,
-) -> Bytes {
+fn preferred_source(
+    value: Option[Option[Span]],
+    global: Option[Option[Span]],
+    fallback: Source,
+) -> Source {
     match value {
-        Some(Some(x)) => clone(x),
-        Some(None()) => take fallback,
+        Some(Some(x)) => Scratch(x),
+        Some(None()) => fallback,
         None() => match global {
-            Some(Some(x)) => clone(x),
-            None | Some(None | Some(..)) => take fallback,
+            Some(Some(x)) => Global(x),
+            None | Some(None | Some(..)) => fallback,
         },
     }
 }
 
-fn header_name(block: Bytes, plain: bool) -> Result[Bytes, limits.Error] {
-    let prefix = if plain {
-        0
-    } else {
-        field_end(block, 345, 155)? - 345
-    }
-    let end = name_end(block)?
-    if prefix == 0 {
-        return Ok(clone(list.slice(block, 0, end)))
-    }
-    let mut joined: Bytes = list.with_capacity(prefix + end + 1)
-    list.append(mut joined, list.slice(block, 345, 345 + prefix))
-    list.push(mut joined, b'/')
-    list.append(mut joined, list.slice(block, 0, end))
-    Ok(take joined)
+fn field_span(block: View[Bytes], start: u64, width: u64) -> Result[Span, limits.Error] {
+    let end = field_end(block, start, width)?
+    Ok(Span(start: start, end: end))
 }
 
-// Take the member that a header with a good checksum describes.
-fn member(
-    mut w: Walk,
-    block: Bytes,
-    plain: bool,
-    n: Numbers,
-) -> Result[Option[Member], limits.Error] {
-    let extended = w.pending || w.shared
-    let mut name = header_name(block, plain)?
-    if extended {
-        name = preferred_bytes(w.pax.path, w.global.path, take name)
+fn header_name(block: View[Bytes], plain: bool) -> Result[(Span, Span), limits.Error] {
+    let prefix = if plain {
+        Span(start: 0, end: 0)
+    } else {
+        Span(start: 345, end: field_end(block, 345, 155)?)
     }
-    limits.path(name, w.depth)?
+    let end = name_end(block)?
+    Ok((prefix, Span(start: 0, end: end)))
+}
+
+// Take the member that a header with a good checksum describes. Text stays lent from the
+// header or the reader's reusable storage.
+fn member(mut r: Reader, plain: bool, n: Numbers) -> Result[Option[Entry], limits.Error] in r {
+    let block = if r.streaming {
+        view r.stream_data
+    } else {
+        list.slice(r.data, r.walk.at - 512, r.walk.at)
+    }
+    let extended = r.walk.pending || r.walk.shared
+    let (prefix, raw_name) = header_name(block, plain)?
+    let mut name_source = Header(raw_name)
+    if extended {
+        name_source = preferred_source(r.walk.pax.path, r.walk.global.path, name_source)
+    }
+    let join = match name_source {
+        Header(_) => prefix.end != prefix.start,
+        Scratch(_) | Global(_) => false,
+    }
+    if join {
+        let start = list.len(r.scratch)
+        list.append(mut r.scratch, list.slice(block, prefix.start, prefix.end))
+        list.push(mut r.scratch, b'/')
+        list.append(mut r.scratch, list.slice(block, raw_name.start, raw_name.end))
+        name_source = Scratch(Span(start: start, end: list.len(r.scratch)))
+    }
+    let name = match name_source {
+        Header(span) => list.slice(block, span.start, span.end),
+        Scratch(span) => list.slice(r.scratch, span.start, span.end),
+        Global(span) => list.slice(r.global_scratch, span.start, span.end),
+    }
+    limits.path(name, r.walk.depth)?
     if n.bad & BAD_SIZE != 0 {
         return Error(Invalid)
     }
     let mut size = n.size
-    let mut link_name: Bytes = if plain {
-        list.new()
+    let mut link_source = if plain {
+        Header(Span(start: 0, end: 0))
     } else {
-        field(block, 157, 100)?
+        Header(field_span(block, 157, 100)?)
     }
     if extended {
-        size = preferred(w.pax.size, w.global.size, size)
-        link_name = preferred_bytes(w.pax.link_name, w.global.link_name, take link_name)
+        size = preferred(r.walk.pax.size, r.walk.global.size, size)
+        link_source = preferred_source(r.walk.pax.link_name, r.walk.global.link_name, link_source)
+    }
+    let link_name = match link_source {
+        Header(span) => list.slice(block, span.start, span.end),
+        Scratch(span) => list.slice(r.scratch, span.start, span.end),
+        Global(span) => list.slice(r.global_scratch, span.start, span.end),
     }
     let kind: limits.Kind = match block[156] {
         0 => Regular,
@@ -561,7 +617,7 @@ fn member(
         return Error(UnsafePath)
     }
     if kind == SymbolicLink {
-        limits.link(link_name, w.depth)?
+        limits.link(link_name, r.walk.depth)?
     } else if list.len(link_name) != 0 {
         return Error(Invalid)
     }
@@ -570,42 +626,42 @@ fn member(
     }
     let mut mtime = Time(seconds: int.narrow(n.seconds), nanos: 0)
     if extended {
-        mtime = preferred(w.pax.mtime, w.global.mtime, mtime)
+        mtime = preferred(r.walk.pax.mtime, r.walk.global.mtime, mtime)
     }
-    let uname: Bytes = if plain {
-        list.new()
+    let uname_span = if plain {
+        Span(start: 0, end: 0)
     } else {
-        field(block, 265, 32)?
+        field_span(block, 265, 32)?
     }
-    let gname: Bytes = if plain {
-        list.new()
+    let gname_span = if plain {
+        Span(start: 0, end: 0)
     } else {
-        field(block, 297, 32)?
+        field_span(block, 297, 32)?
     }
-    if w.pending {
-        w.pax = empty_pax()
-        w.pending = false
-    }
-    let left = w.size - w.at
+    let uname = list.slice(block, uname_span.start, uname_span.end)
+    let gname = list.slice(block, gname_span.start, gname_span.end)
+    let left = r.walk.size - r.walk.at
     if size > left || padding(size) > left - size {
         return Error(Truncated)
     }
-    limits.entry(mut w.budget, size)?
+    limits.entry(mut r.walk.budget, size)?
     if size != 0 {
-        w.left = size
-        w.part = Body
+        r.walk.left = size
+        r.walk.part = Body
     }
-    Ok(Some(Member(
-        name: take name,
+    r.walk.pending = false
+    Ok(Some(Entry(
+        name: view name,
         kind: kind,
         size: size,
-        link_name: take link_name,
+        link_name: view link_name,
         mode: n.mode,
         uid: n.uid,
         gid: n.gid,
-        uname: take uname,
-        gname: take gname,
+        uname: view uname,
+        gname: view gname,
         mtime: mtime,
+        data: None(),
     )))
 }
 
@@ -682,44 +738,64 @@ fn feed_body(mut w: Walk, clean: bool) -> Result[(), limits.Error] {
 }
 
 // Read the range `want` asked for, unless it is a body. A header may complete a member.
-fn feed(mut w: Walk, data: Bytes) -> Result[Option[Member], limits.Error] {
-    w.at += list.len(data)
-    match w.part {
+fn feed(mut r: Reader) -> Result[Option[Entry], limits.Error] in r {
+    let n: u64 = if r.streaming {
+        list.len(r.stream_data)
+    } else {
+        match r.walk.part {
+            Header | SecondZero => 512,
+            LocalRecords | GlobalRecords => r.walk.left,
+            Padding => padding(r.walk.at),
+            Trailer => order.min(r.walk.size - r.walk.at, CHUNK),
+            Body | Done => 0,
+        }
+    }
+    let data = if r.streaming {
+        view r.stream_data
+    } else {
+        list.slice(r.data, r.walk.at, r.walk.at + n)
+    }
+    r.walk.at += list.len(data)
+    match r.walk.part {
         Header => {
             if zeros(data) {
-                if w.pending {
+                if r.walk.pending {
                     return Error(Invalid)
                 }
-                w.part = SecondZero
+                r.walk.part = SecondZero
                 return Ok(None())
             }
-            return feed_header(mut w, data)
+            if !r.walk.pending {
+                list.clear(mut r.scratch)
+                r.walk.pax = empty_pax()
+            }
+            return feed_header(mut r)
         },
         LocalRecords => {
             // One extended header per member: readers disagree on which of several wins.
-            if w.pending {
+            if r.walk.pending {
                 return Error(Invalid)
             }
-            pax_records(mut w.pax, data, mut w.budget)?
-            w.pending = true
-            w.part = after_records(w)
+            pax_records(mut r.walk.pax, data, mut r.scratch, mut r.walk.budget)?
+            r.walk.pending = true
+            r.walk.part = after_records(r.walk)
         },
         GlobalRecords => {
-            pax_records(mut w.global, data, mut w.budget)?
-            w.shared = true
-            w.part = after_records(w)
+            pax_records(mut r.walk.global, data, mut r.global_scratch, mut r.walk.budget)?
+            r.walk.shared = true
+            r.walk.part = after_records(r.walk)
         },
         SecondZero | Trailer => {
             if !zeros(data) {
                 return Error(Invalid)
             }
-            w.part = Trailer
+            r.walk.part = Trailer
         },
         Padding => {
             if !zeros(data) {
                 return Error(Invalid)
             }
-            w.part = Header
+            r.walk.part = Header
         },
         Body | Done => fail("a body has no header"),
     }
@@ -734,7 +810,12 @@ fn after_records(w: Walk) -> Part {
     }
 }
 
-fn feed_header(mut w: Walk, block: Bytes) -> Result[Option[Member], limits.Error] {
+fn feed_header(mut r: Reader) -> Result[Option[Entry], limits.Error] in r {
+    let block = if r.streaming {
+        view r.stream_data
+    } else {
+        list.slice(r.data, r.walk.at - 512, r.walk.at)
+    }
     let n = header_numbers(block)
     let scan = scan_header(block)
     if n.bad & BAD_SUM != 0 {
@@ -751,18 +832,18 @@ fn feed_header(mut w: Walk, block: Bytes) -> Result[Option[Member], limits.Error
         if n.bad & BAD_SIZE != 0 {
             return Error(Invalid)
         }
-        if n.size > w.entry_bytes {
+        if n.size > r.walk.entry_bytes {
             return Error(EntryLimit)
         }
-        w.left = n.size
-        w.part = if marker == 120 {
+        r.walk.left = n.size
+        r.walk.part = if marker == 120 {
             LocalRecords
         } else {
             GlobalRecords
         }
         return Ok(None())
     }
-    member(mut w, block, scan.plain, n)
+    member(mut r, scan.plain, n)
 }
 
 /// Open immutable input. Bodies stay in it, so nothing copies them.
@@ -771,12 +852,19 @@ pub fn reader(
     caps: limits.Limits,
     depth: u64,
 ) -> Result[Reader, limits.Error] in data {
-    Ok(Reader(data: view data, walk: new_walk(list.len(data), caps, depth)?))
+    Ok(Reader(
+        data: view data,
+        stream_data: list.new(),
+        streaming: false,
+        walk: new_walk(list.len(data), caps, depth)?,
+        scratch: list.new(),
+        global_scratch: list.new(),
+    ))
 }
 
 /// The next member, or None after the end blocks. Checks the body before it is passed, so
 /// commit effects only once this returns None.
-pub fn next(mut r: Reader) -> Result[Option[Member], limits.Error] {
+pub fn next(mut r: Reader) -> Result[Option[Entry], limits.Error] in r {
     while let Some(n) = want(mut r.walk)? {
         let at = r.walk.at
         let data = list.slice(r.data, at, at + n)
@@ -784,7 +872,7 @@ pub fn next(mut r: Reader) -> Result[Option[Member], limits.Error] {
             let body = order.min(r.walk.left, CHUNK)
             feed_body(mut r.walk, zeros(list.slice(data, body, n)))?
         } else {
-            let got = feed(mut r.walk, data)
+            let got = feed(mut r)
             if let Ok(None()) = got {
                 continue
             }
@@ -812,22 +900,45 @@ pub fn stream(
     caps: limits.Limits,
     depth: u64,
     source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
-    receive: scoped fn(Event) -> Result[(), limits.Error] waits,
+    receive: scoped fn(Entry) -> Result[(), limits.Error] waits,
 ) -> Result[(), limits.Error] waits {
-    let mut w = new_walk(size, caps, depth)?
-    while let Some(n) = want(mut w)? {
-        let mut data = source(w.at, n)?
+    let empty: Bytes = list.new()
+    let mut r = Reader(
+        data: view empty,
+        stream_data: list.new(),
+        streaming: true,
+        walk: new_walk(size, caps, depth)?,
+        scratch: list.new(),
+        global_scratch: list.new(),
+    )
+    while let Some(n) = want(mut r.walk)? {
+        let mut data = source(r.walk.at, n)?
         if list.len(data) != n {
             return Error(Truncated)
         }
-        if w.part == Body {
-            let body = order.min(w.left, CHUNK)
+        if r.walk.part == Body {
+            let body = order.min(r.walk.left, CHUNK)
             let clean = zeros(list.slice(data, body, n))
             list.truncate(mut data, body)
-            receive(TarData(take data))?
-            feed_body(mut w, clean)?
-        } else if let Some(m) = feed(mut w, data)? {
-            receive(TarEntry(take m))?
+            receive(Entry(
+                name: view list.slice(data, 0, 0),
+                kind: Regular,
+                size: 0,
+                link_name: view list.slice(data, 0, 0),
+                mode: 0,
+                uid: 0,
+                gid: 0,
+                uname: view list.slice(data, 0, 0),
+                gname: view list.slice(data, 0, 0),
+                mtime: Time(seconds: 0, nanos: 0),
+                data: Some(view data),
+            ))?
+            feed_body(mut r.walk, clean)?
+        } else {
+            r.stream_data = take data
+            if let Some(m) = feed(mut r)? {
+                receive(m)?
+            }
         }
     }
     Ok(())

@@ -427,18 +427,24 @@ fn name_order(members: List[Member]) -> NameOrder {
             skip -= 1
         }
     }
+    let mut already_ordered = true
     for i in 0u64 .. count {
         // A path holds no NUL, so a short name can be filled up with them and still sorts first.
         let name = view members[i].name
+        if i != 0 && list.compare_bytes(members[i - 1].name, name) == Greater {
+            already_ordered = false
+        }
         let word = limits.short_word(name, skip, order.min(list.len(name) - skip, 8))
         sorted.places[i] = ((int.swap_bytes(word) >> bits) << bits) | i
     }
-    list.sort_stable(
-        mut sorted.places,
-        fn(a: u64, b: u64) -> Order {
-            order.compare(a, b)
-        },
-    )
+    if !already_ordered {
+        list.sort_stable(
+            mut sorted.places,
+            fn(a: u64, b: u64) -> Order {
+                order.compare(a, b)
+            },
+        )
+    }
     // Names that agree in these bits still need a full comparison.
     let mask = (1 << bits) - 1
     let mut lo = 0u64

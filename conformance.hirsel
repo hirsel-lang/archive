@@ -83,9 +83,10 @@ fn read_tar(data: Bytes, name: Bytes, expected: Bytes, seconds: i64, nanos: u32)
             cursor += n
             range(data, at, n)
         },
-        scoped fn(event: tar.Event) -> Result[(), limits.Error] {
-            match event {
-                TarEntry(member) => {
+        scoped fn(member: tar.Entry) -> Result[(), limits.Error] {
+            match member.data {
+                Some(chunk) => list.append(mut received, chunk),
+                None() => {
                     check(
                         member.name == name
                             && member.kind == Regular
@@ -99,7 +100,6 @@ fn read_tar(data: Bytes, name: Bytes, expected: Bytes, seconds: i64, nanos: u32)
                     check(member.uid == 0 && member.gid == 0, "TAR ownership")
                     count += 1
                 },
-                TarData(chunk) => list.append(mut received, chunk),
             }
             Ok(())
         },

@@ -8,7 +8,7 @@ fn tar_result(data: Bytes, caps: limits.Limits) -> Result[(), limits.Error] wait
         scoped fn(at: u64, n: u64) -> Result[Bytes, limits.Error] {
             range(data, at, n)
         },
-        scoped fn(_event: tar.Event) -> Result[(), limits.Error] {
+        scoped fn(_member: tar.Entry) -> Result[(), limits.Error] {
             Ok(())
         },
     )

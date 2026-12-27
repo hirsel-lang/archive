@@ -470,9 +470,10 @@ fn gather_tar(data: Bytes) -> Result[List[Got], limits.Error] waits {
         scoped fn(at: u64, n: u64) -> Result[Bytes, limits.Error] {
             range(data, at, n)
         },
-        scoped fn(event: tar.Event) -> Result[(), limits.Error] {
-            match event {
-                TarEntry(m) => {
+        scoped fn(m: tar.Entry) -> Result[(), limits.Error] {
+            match m.data {
+                Some(chunk) => list.append(mut all, chunk),
+                None() => {
                     list.push(mut starts, list.len(all))
                     list.push(
                         mut heads,
@@ -487,7 +488,6 @@ fn gather_tar(data: Bytes) -> Result[List[Got], limits.Error] waits {
                         ),
                     )
                 },
-                TarData(chunk) => list.append(mut all, chunk),
             }
             Ok(())
         },
