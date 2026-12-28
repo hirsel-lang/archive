@@ -11,10 +11,10 @@ the data callback returns.
 
 `tar.write` sorts names by unsigned byte order. For each range of a body it calls
 `source` with the member's index in the original input list, the offset, the length and
-a function that takes exactly those bytes. Output goes to `sink` in order, gathered in
-pieces of up to 32 KiB that are only lent for the call. A body range or extended header
-of at least 16 KiB goes to `sink` directly. The writer never holds the whole archive, and it
-returns the archive's size. An error can leave part of an archive in the sink.
+a function that takes exactly those bytes. The writer gathers headers and padding in
+a 32 KiB buffer and passes body ranges and PAX records directly to the sink. Each
+piece is lent only for the call. The writer never holds the whole archive and returns
+its size. An error can leave part of an archive in the sink.
 
 `tar.file` sets mode 0644, zero ownership and empty owner names. Supply the mtime explicitly. The reader
 and writer accept USTAR and PAX path, linkpath, size and nanosecond mtime.

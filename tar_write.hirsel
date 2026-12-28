@@ -25,8 +25,11 @@ fn octal_digits(value: u64) -> u64 {
     ones | DIGITS
 }
 
-// Output is gathered in blocks of this size. A body range of at least half goes to the sink as
-// it is.
+fn octal_tail(value: u64) -> u64 {
+    ((value >> 6) & 7) | ((value & 56) << 5) | ((value & 7) << 16) | 0x303030
+}
+
+// Gather headers and padding. Body ranges pass directly from the source to the sink.
 const FILL: u64 = 32768
 
 // The finished part of the archive waits in buffer[0 .. used].
@@ -160,7 +163,8 @@ fn validate_member(m: Member, caps: limits.Limits) -> Result[(), limits.Error] {
     if list.len(m.uname) > 32 || list.len(m.gname) > 32 {
         return Error(Invalid)
     }
-    if list.contains(m.uname, 0) || list.contains(m.gname, 0) {
+    if (!list.is_empty(m.uname) && list.contains(m.uname, 0))
+        || (!list.is_empty(m.gname) && list.contains(m.gname, 0)) {
         return Error(Invalid)
     }
     Ok(())
@@ -183,18 +187,9 @@ fn put(
     data: Bytes,
     sink: scoped fn(Bytes) -> Result[(), limits.Error] waits,
 ) -> Result[(), limits.Error] waits {
-    let n = list.len(data)
-    admit(mut f, n)?
-    let direct = n >= FILL / 2
-    if direct || n > FILL - f.used {
-        flush(mut f, sink)?
-        if direct {
-            return sink(data)
-        }
-    }
-    list.copy_from_slice(mut f.buffer, f.used, data)
-    f.used += n
-    Ok(())
+    admit(mut f, list.len(data))?
+    flush(mut f, sink)?
+    sink(data)
 }
 
 // n is at most two blocks.
@@ -243,9 +238,9 @@ fn put_header(
     let gid = octal_digits(m.gid) >> 8
     // Eleven digits and a NUL: the first eight digits, then the last three.
     let size = octal_digits(x.size >> 9)
-    let size_end = (octal_digits(x.size) >> 40) & 0xffffff
+    let size_end = octal_tail(x.size)
     let seconds = octal_digits(x.seconds >> 9)
-    let seconds_end = (octal_digits(x.seconds) >> 40) & 0xffffff
+    let seconds_end = octal_tail(x.seconds)
     list.set_word_le(mut f.buffer, at + 100, mode)
     list.set_word_le(mut f.buffer, at + 108, uid)
     list.set_word_le(mut f.buffer, at + 116, gid)
@@ -397,25 +392,80 @@ fn put_extended(
 // name's first bits as fit.
 type NameOrder {
     places: List[u64],
-    // Width of the index.
+    // A zero width denotes input order.
     bits: u64,
+    // Report the first duplicate only when the writer reaches it.
+    duplicate: u64,
 }
 
-fn place(names: NameOrder, i: u64) -> u64 {
-    names.places[i] & ((1 << names.bits) - 1)
+// A stable pass leaves the original member order intact for equal keys.
+fn radix_pass(src: List[u64], mut dst: List[u64], shift: u64) {
+    let mut counts: Inline[u64, 256] = [0; 256]
+    for k in src {
+        counts[(k >> shift) & 255] += 1
+    }
+    let mut at = 0u64
+    for i in 0u64 .. 256 {
+        let n = counts[i]
+        counts[i] = at
+        at += n
+    }
+    for k in src {
+        let i = (k >> shift) & 255
+        dst[counts[i]] = k
+        counts[i] += 1
+    }
 }
 
-fn same_key(names: NameOrder, i: u64, j: u64) -> bool {
-    names.places[i] >> names.bits == names.places[j] >> names.bits
+fn radix(mut keys: List[u64], bits: u64) {
+    // Start above the index and skip digits shared by every name.
+    let mut varying = 0u64
+    let first = keys[0]
+    for k in keys {
+        varying |= first ^ k
+    }
+    let mut temp = list.filled(list.len(keys), 0u64)
+    let mut shift = bits
+    let mut second = false
+    while shift < 64 {
+        if ((varying >> shift) & 255) != 0 {
+            if second {
+                radix_pass(temp, mut keys, shift)
+            } else {
+                radix_pass(keys, mut temp, shift)
+            }
+            second = !second
+        }
+        shift += 8
+    }
+    if second {
+        keys = take temp
+    }
 }
 
 fn name_order(members: List[Member]) -> NameOrder {
     let count = list.len(members)
-    let bits: u64 = 64 - int.widen(int.leading_zeros(count))
-    let mut sorted = NameOrder(places: list.filled(count, 0), bits: bits)
-    if count == 0 {
-        return take sorted
+    let mut duplicate = count
+    let mut ordered = true
+    let mut pos = 1u64
+    while pos < count {
+        match list.compare_bytes(members[pos - 1].name, members[pos].name) {
+            Greater => {
+                ordered = false
+                break
+            },
+            Equal => {
+                duplicate = order.min(duplicate, pos)
+            },
+            Less => (),
+        }
+        pos += 1
     }
+    if ordered {
+        return NameOrder(places: list.new(), bits: 0, duplicate: duplicate)
+    }
+    let bits: u64 = 64 - int.widen(int.leading_zeros(count))
+    let mut sorted = NameOrder(places: list.filled(count, 0), bits: bits, duplicate: count)
     // Every name shares its first `skip` bytes, so they say nothing about order.
     let first = view members[0].name
     let mut skip = list.len(first)
@@ -427,17 +477,16 @@ fn name_order(members: List[Member]) -> NameOrder {
             skip -= 1
         }
     }
-    let mut already_ordered = true
     for i in 0u64 .. count {
         // A path holds no NUL, so a short name can be filled up with them and still sorts first.
         let name = view members[i].name
-        if already_ordered && i != 0 && list.compare_bytes(members[i - 1].name, name) == Greater {
-            already_ordered = false
-        }
         let word = limits.short_word(name, skip, order.min(list.len(name) - skip, 8))
-        sorted.places[i] = ((int.swap_bytes(word) >> bits) << bits) | i
+        let key = ((int.swap_bytes(word) >> bits) << bits) | i
+        sorted.places[i] = key
     }
-    if !already_ordered {
+    if count >= 1024 {
+        radix(mut sorted.places, bits)
+    } else {
         list.sort_stable(
             mut sorted.places,
             fn(a: u64, b: u64) -> Order {
@@ -450,7 +499,8 @@ fn name_order(members: List[Member]) -> NameOrder {
     let mut lo = 0u64
     while lo < count {
         let mut hi = lo + 1
-        while hi < count && same_key(sorted, lo, hi) {
+        let key = sorted.places[lo] >> bits
+        while hi < count && sorted.places[hi] >> bits == key {
             hi += 1
         }
         if hi - lo > 1 {
@@ -461,6 +511,12 @@ fn name_order(members: List[Member]) -> NameOrder {
                     list.compare_bytes(members[a & mask].name, members[b & mask].name)
                 },
             )
+            for i in 1u64 .. list.len(run) {
+                if members[run[i - 1] & mask].name == members[run[i] & mask].name {
+                    sorted.duplicate = order.min(sorted.duplicate, lo + i)
+                    break
+                }
+            }
             list.copy_from_slice(mut sorted.places, lo, run)
         }
         lo = hi
@@ -499,12 +555,17 @@ pub fn write(
         room: caps.input_bytes,
         budget: take budget,
     )
-    for i in 0u64 .. list.len(names.places) {
-        let id = place(names, i)
-        let m = view members[id]
-        if i > 0 && same_key(names, i - 1, i) && m.name == members[place(names, i - 1)].name {
+    let mask = (1u64 << names.bits) - 1
+    for i in 0u64 .. list.len(members) {
+        if i == names.duplicate {
             return Error(Invalid)
         }
+        let id = if names.bits == 0 {
+            i
+        } else {
+            names.places[i] & mask
+        }
+        let m = view members[id]
         put_member(mut f, m, caps, sink)?
         let mut at = 0u64
         while at < m.size {

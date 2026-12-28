@@ -127,5 +127,62 @@ fn tar_hot_path_differential() -> Result[(), String] {
         Some(Some(value)) if value.seconds == -2 && value.nanos == 750000000 => (),
         None | Some(None | Some(..)) => return Error("PAX time value changed"),
     }
+    // Superseded global values must not accumulate, even with repeated keys.
+    let mut state = result.unwrap(new_state(65536, limits.defaults(), 0))
+    let links = b"19 linkpath=target\n"
+    let paths = b"15 path=before\n14 path=after\n"
+    state.walk.part = GlobalRecords
+    let _ = feed(mut state, links) ?=> |_| "global link"
+    for _ in 0u64 .. 128 {
+        state.walk.part = GlobalRecords
+        let _ = feed(mut state, paths) ?=> |_| "global path"
+        if list.len(state.global_scratch) != 11 {
+            return Error("superseded PAX values retained")
+        }
+        let Some(Some(path)) = state.walk.global.path else {
+            return Error("missing global path")
+        }
+        let Some(Some(link)) = state.walk.global.link_name else {
+            return Error("missing global link")
+        }
+        if list.slice(state.global_scratch, path.start, path.end) != b"after"
+            || list.slice(state.global_scratch, link.start, link.end) != b"target" {
+            return Error("global values changed during compaction")
+        }
+    }
+    state.walk.part = GlobalRecords
+    let _ = feed(mut state, b"8 path=\n") ?=> |_| "delete global path"
+    let Some(None()) = state.walk.global.path else {
+        return Error("missing deletion")
+    }
+    if state.global_scratch != b"target" {
+        return Error("deleted global path retained")
+    }
+    // A mix of short and colliding keys above the radix threshold. A full
+    // byte sort is the oracle for both the tie breaks and the permutation.
+    let mut members: List[Member] = list.new()
+    let mut expected: List[u64] = list.new()
+    for i in 0u64 .. 1100 {
+        let path = if i % 2 == 0 {
+            "dir/common-prefix-\(i)"
+        } else {
+            "dir/\(i)"
+        }
+        list.push(mut members, file(clone(string.as_bytes(path)), 0, Time(seconds: 0, nanos: 0)))
+        list.push(mut expected, i)
+    }
+    list.sort_stable(
+        mut expected,
+        scoped fn(a: u64, b: u64) -> Order {
+            list.compare_bytes(members[a].name, members[b].name)
+        },
+    )
+    let sorted = name_order(members)
+    let mask = (1u64 << sorted.bits) - 1
+    for i in 0u64 .. list.len(expected) {
+        if (sorted.places[i] & mask) != expected[i] {
+            return Error("packed names disagree with byte order")
+        }
+    }
     Ok(())
 }

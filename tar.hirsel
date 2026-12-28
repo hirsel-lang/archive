@@ -65,10 +65,13 @@ type Walk {
     pending: bool,
     // Some global extended header came before.
     shared: bool,
+    plain: bool,
+    numbers: Numbers,
 }
 
 type Part: key =
     Header
+    | MemberHeader
     | SecondZero
     | Trailer
     | LocalRecords
@@ -80,8 +83,10 @@ type Part: key =
 /// A cursor over one immutable TAR input.
 pub opaque scoped type Reader {
     data: View[Bytes],
-    stream_data: Bytes,
-    streaming: bool,
+    state: State,
+}
+
+type State {
     walk: Walk,
     scratch: Bytes,
     global_scratch: Bytes,
@@ -511,33 +516,35 @@ fn pax_records(
     Ok(())
 }
 
-// Retain only the global text values that are still in force. A global header can
-// replace one value many times, so compact after parsing it as well as before the
-// next header. The temporary old and new buffers are bounded by the current header
-// and the values in force, rather than by the complete archive history.
-fn compact_global(mut r: Reader) {
-    let old = clone(r.global_scratch)
-    list.clear(mut r.global_scratch)
-    let path = match r.walk.global.path {
-        Some(Some(span)) => {
-            let start = list.len(r.global_scratch)
-            list.append(mut r.global_scratch, list.slice(old, span.start, span.end))
-            Some(Some(Span(start: start, end: list.len(r.global_scratch))))
-        },
-        Some(None()) => Some(None()),
-        None() => None(),
+fn retain_text(mut data: Bytes, mut field: Option[Option[Span]], at: u64) -> u64 {
+    if let Some(Some(span)) = field {
+        let n = span.end - span.start
+        list.copy_within(mut data, span.start, at, n)
+        field = Some(Some(Span(start: at, end: at + n)))
+        return at + n
     }
-    let link_name = match r.walk.global.link_name {
-        Some(Some(span)) => {
-            let start = list.len(r.global_scratch)
-            list.append(mut r.global_scratch, list.slice(old, span.start, span.end))
-            Some(Some(Span(start: start, end: list.len(r.global_scratch))))
-        },
-        Some(None()) => Some(None()),
-        None() => None(),
+    at
+}
+
+// Slide the two live values toward the front in storage order, so neither
+// copy can overwrite the source of the other.
+fn compact_global(mut r: State) {
+    let path_start = match r.walk.global.path {
+        Some(Some(path)) => path.start,
+        None | Some(None) => 0u64,
     }
-    r.walk.global.path = path
-    r.walk.global.link_name = link_name
+    let link_start = match r.walk.global.link_name {
+        Some(Some(link)) => link.start,
+        None | Some(None) => 0u64,
+    }
+    let end = if path_start <= link_start {
+        let at = retain_text(mut r.global_scratch, mut r.walk.global.path, 0)
+        retain_text(mut r.global_scratch, mut r.walk.global.link_name, at)
+    } else {
+        let at = retain_text(mut r.global_scratch, mut r.walk.global.link_name, 0)
+        retain_text(mut r.global_scratch, mut r.walk.global.path, at)
+    }
+    list.truncate(mut r.global_scratch, end)
 }
 
 fn preferred[T: plain](value: Option[Option[T]], global: Option[Option[T]], fallback: T) -> T {
@@ -574,123 +581,6 @@ fn field_span(block: View[Bytes], start: u64, width: u64) -> Result[Span, limits
     Ok(Span(start: start, end: end))
 }
 
-fn header_name(block: View[Bytes], plain: bool) -> Result[(Span, Span), limits.Error] {
-    let prefix = if plain {
-        Span(start: 0, end: 0)
-    } else {
-        Span(start: 345, end: field_end(block, 345, 155)?)
-    }
-    let end = name_end(block)?
-    Ok((prefix, Span(start: 0, end: end)))
-}
-
-// Take the member that a header with a good checksum describes. Text stays lent from the
-// header or the reader's reusable storage.
-fn member(mut r: Reader, plain: bool, n: Numbers) -> Result[Option[Entry], limits.Error] in r {
-    let block = if r.streaming {
-        view r.stream_data
-    } else {
-        list.slice(r.data, r.walk.at - 512, r.walk.at)
-    }
-    let extended = r.walk.pending || r.walk.shared
-    let (prefix, raw_name) = header_name(block, plain)?
-    let mut name_source = Header(raw_name)
-    if extended {
-        name_source = preferred_source(r.walk.pax.path, r.walk.global.path, name_source)
-    }
-    let join = match name_source {
-        Header(_) => prefix.end != prefix.start,
-        Scratch(_) | Global(_) => false,
-    }
-    if join {
-        let start = list.len(r.scratch)
-        list.append(mut r.scratch, list.slice(block, prefix.start, prefix.end))
-        list.push(mut r.scratch, b'/')
-        list.append(mut r.scratch, list.slice(block, raw_name.start, raw_name.end))
-        name_source = Scratch(Span(start: start, end: list.len(r.scratch)))
-    }
-    let name = match name_source {
-        Header(span) => list.slice(block, span.start, span.end),
-        Scratch(span) => list.slice(r.scratch, span.start, span.end),
-        Global(span) => list.slice(r.global_scratch, span.start, span.end),
-    }
-    limits.path(name, r.walk.depth)?
-    if n.bad & BAD_SIZE != 0 {
-        return Error(Invalid)
-    }
-    let mut size = n.size
-    let mut link_source = if plain {
-        Header(Span(start: 0, end: 0))
-    } else {
-        Header(field_span(block, 157, 100)?)
-    }
-    if extended {
-        size = preferred(r.walk.pax.size, r.walk.global.size, size)
-        link_source = preferred_source(r.walk.pax.link_name, r.walk.global.link_name, link_source)
-    }
-    let link_name = match link_source {
-        Header(span) => list.slice(block, span.start, span.end),
-        Scratch(span) => list.slice(r.scratch, span.start, span.end),
-        Global(span) => list.slice(r.global_scratch, span.start, span.end),
-    }
-    let kind: limits.Kind = match block[156] {
-        0 => Regular,
-        48 => Regular,
-        53 => Folder,
-        50 => SymbolicLink,
-        _ => return Error(Unsupported),
-    }
-    if name[list.len(name) - 1] == 47 && kind != Folder {
-        return Error(UnsafePath)
-    }
-    if kind == SymbolicLink {
-        limits.link(link_name, r.walk.depth)?
-    } else if list.len(link_name) != 0 {
-        return Error(Invalid)
-    }
-    if kind != Regular && size != 0 || n.bad != 0 {
-        return Error(Invalid)
-    }
-    let mut mtime = Time(seconds: int.narrow(n.seconds), nanos: 0)
-    if extended {
-        mtime = preferred(r.walk.pax.mtime, r.walk.global.mtime, mtime)
-    }
-    let uname_span = if plain {
-        Span(start: 0, end: 0)
-    } else {
-        field_span(block, 265, 32)?
-    }
-    let gname_span = if plain {
-        Span(start: 0, end: 0)
-    } else {
-        field_span(block, 297, 32)?
-    }
-    let uname = list.slice(block, uname_span.start, uname_span.end)
-    let gname = list.slice(block, gname_span.start, gname_span.end)
-    let left = r.walk.size - r.walk.at
-    if size > left || padding(size) > left - size {
-        return Error(Truncated)
-    }
-    limits.entry(mut r.walk.budget, size)?
-    if size != 0 {
-        r.walk.left = size
-        r.walk.part = Body
-    }
-    r.walk.pending = false
-    Ok(Some(Entry(
-        name: view name,
-        kind: kind,
-        size: size,
-        link_name: view link_name,
-        mode: n.mode,
-        uid: n.uid,
-        gid: n.gid,
-        uname: view uname,
-        gname: view gname,
-        mtime: mtime,
-    )))
-}
-
 fn padding(size: u64) -> u64 {
     int.wrapping_sub(0, size) & 511
 }
@@ -711,6 +601,8 @@ fn new_walk(size: u64, caps: limits.Limits, depth: u64) -> Result[Walk, limits.E
         global: empty_pax(),
         pending: false,
         shared: false,
+        plain: false,
+        numbers: Numbers(size: 0, mode: 0, uid: 0, gid: 0, seconds: 0, sum: 0, bad: 0),
     ))
 }
 
@@ -732,6 +624,7 @@ fn want(mut w: Walk) -> Result[Option[u64], limits.Error] {
             }
             order.min(w.size - w.at, CHUNK)
         },
+        MemberHeader => fail("a member is already ready"),
         Done => return Ok(None()),
     }
     if n > w.size - w.at {
@@ -744,11 +637,10 @@ fn want(mut w: Walk) -> Result[Option[u64], limits.Error] {
 }
 
 // Pass the body range `want` asked for. Its padding costs a step of its own.
-fn feed_body(mut w: Walk, clean: bool) -> Result[(), limits.Error] {
-    let n = order.min(w.left, CHUNK)
-    let skip = padding(n)
-    w.left -= n
-    w.at += n + skip
+fn feed_body(mut w: Walk, n: u64, body: u64, clean: bool) -> Result[(), limits.Error] {
+    let skip = n - body
+    w.left -= body
+    w.at += n
     if w.left == 0 {
         w.part = Header
     }
@@ -763,13 +655,8 @@ fn feed_body(mut w: Walk, clean: bool) -> Result[(), limits.Error] {
     Ok(())
 }
 
-// Read the range `want` asked for, unless it is a body. A header may complete a member.
-fn feed(mut r: Reader, n: u64) -> Result[Option[Entry], limits.Error] in r {
-    let data = if r.streaming {
-        view r.stream_data
-    } else {
-        list.slice(r.data, r.walk.at, r.walk.at + n)
-    }
+// A header is ready for member validation only after all preceding ranges.
+fn feed(mut r: State, data: Bytes) -> Result[(), limits.Error] {
     r.walk.at += list.len(data)
     match r.walk.part {
         Header => {
@@ -778,13 +665,12 @@ fn feed(mut r: Reader, n: u64) -> Result[Option[Entry], limits.Error] in r {
                     return Error(Invalid)
                 }
                 r.walk.part = SecondZero
-                return Ok(None())
+                return Ok(())
             }
-            if !r.walk.pending {
+            if !r.walk.pending && !list.is_empty(r.scratch) {
                 list.clear(mut r.scratch)
-                r.walk.pax = empty_pax()
             }
-            return feed_header(mut r)
+            return feed_header(mut r.walk, data)
         },
         LocalRecords => {
             // One extended header per member: readers disagree on which of several wins.
@@ -813,9 +699,9 @@ fn feed(mut r: Reader, n: u64) -> Result[Option[Entry], limits.Error] in r {
             }
             r.walk.part = Header
         },
-        Body | Done => fail("a body has no header"),
+        Body | MemberHeader | Done => fail("a body has no header"),
     }
-    Ok(None())
+    Ok(())
 }
 
 fn after_records(w: Walk) -> Part {
@@ -826,12 +712,7 @@ fn after_records(w: Walk) -> Part {
     }
 }
 
-fn feed_header(mut r: Reader) -> Result[Option[Entry], limits.Error] in r {
-    let block = if r.streaming {
-        view r.stream_data
-    } else {
-        list.slice(r.data, r.walk.at - 512, r.walk.at)
-    }
+fn feed_header(mut w: Walk, block: Bytes) -> Result[(), limits.Error] {
     let n = header_numbers(block)
     let scan = scan_header(block)
     if n.bad & BAD_SUM != 0 {
@@ -848,18 +729,21 @@ fn feed_header(mut r: Reader) -> Result[Option[Entry], limits.Error] in r {
         if n.bad & BAD_SIZE != 0 {
             return Error(Invalid)
         }
-        if n.size > r.walk.entry_bytes {
+        if n.size > w.entry_bytes {
             return Error(EntryLimit)
         }
-        r.walk.left = n.size
-        r.walk.part = if marker == 120 {
+        w.left = n.size
+        w.part = if marker == 120 {
             LocalRecords
         } else {
             GlobalRecords
         }
-        return Ok(None())
+        return Ok(())
     }
-    member(mut r, scan.plain, n)
+    w.part = MemberHeader
+    w.plain = scan.plain
+    w.numbers = n
+    Ok(())
 }
 
 /// Open immutable input. Bodies stay in it, so nothing copies them.
@@ -868,44 +752,158 @@ pub fn reader(
     caps: limits.Limits,
     depth: u64,
 ) -> Result[Reader, limits.Error] in data {
-    Ok(Reader(
-        data: view data,
-        stream_data: list.new(),
-        streaming: false,
-        walk: new_walk(list.len(data), caps, depth)?,
-        scratch: list.new(),
-        global_scratch: list.new(),
-    ))
+    Ok(Reader(data: view data, state: new_state(list.len(data), caps, depth)?))
+}
+
+fn new_state(size: u64, caps: limits.Limits, depth: u64) -> Result[State, limits.Error] {
+    Ok(State(walk: new_walk(size, caps, depth)?, scratch: list.new(), global_scratch: list.new()))
 }
 
 /// The next member, or None after the end blocks. Checks the body before it is passed, so
 /// commit effects only once this returns None.
 pub fn next(mut r: Reader) -> Result[Option[Entry], limits.Error] in r {
-    while let Some(n) = want(mut r.walk)? {
-        let at = r.walk.at
+    // A stream lends only the header at offset zero. A cursor advances to it here.
+    let mut at = 0u64
+    while r.state.walk.part != MemberHeader {
+        let Some(n) = want(mut r.state.walk)? else {
+            return Ok(None())
+        }
+        at = r.state.walk.at
         let data = list.slice(r.data, at, at + n)
-        if r.walk.part == Body {
-            let body = order.min(r.walk.left, CHUNK)
-            feed_body(mut r.walk, zeros(list.slice(data, body, n)))?
+        if r.state.walk.part == Body {
+            let body = order.min(r.state.walk.left, n)
+            feed_body(mut r.state.walk, n, body, zeros(list.slice(data, body, n)))?
         } else {
-            let got = feed(mut r, n)
-            if let Ok(None()) = got {
-                continue
-            }
-            return take got
+            feed(mut r.state, data)?
         }
     }
-    Ok(None())
+    r.state.walk.part = Header
+    let block = list.slice(r.data, at, at + 512)
+    let plain = r.state.walk.plain
+    let n = view r.state.walk.numbers
+    let extended = r.state.walk.pending || r.state.walk.shared
+    let prefix_end = if plain {
+        345u64
+    } else {
+        field_end(block, 345, 155)?
+    }
+    let raw_name = Span(start: 0, end: name_end(block)?)
+    let mut name_source = Header(raw_name)
+    if extended {
+        name_source = preferred_source(r.state.walk.pax.path, r.state.walk.global.path, name_source)
+    }
+    let join = match name_source {
+        Header(_) => prefix_end != 345,
+        Scratch(_) | Global(_) => false,
+    }
+    if join {
+        let start = list.len(r.state.scratch)
+        list.append(mut r.state.scratch, list.slice(block, 345, prefix_end))
+        list.push(mut r.state.scratch, b'/')
+        list.append(mut r.state.scratch, list.slice(block, raw_name.start, raw_name.end))
+        name_source = Scratch(Span(start: start, end: list.len(r.state.scratch)))
+    }
+    let name = match name_source {
+        Header(span) => list.slice(block, span.start, span.end),
+        Scratch(span) => list.slice(r.state.scratch, span.start, span.end),
+        Global(span) => list.slice(r.state.global_scratch, span.start, span.end),
+    }
+    if let Header(span) = name_source {
+        limits.path_prefix(block, span.end, r.state.walk.depth)?
+    } else {
+        limits.path(name, r.state.walk.depth)?
+    }
+    if n.bad & BAD_SIZE != 0 {
+        return Error(Invalid)
+    }
+    let mut size = n.size
+    let mut link_source = if plain {
+        Header(Span(start: 0, end: 0))
+    } else {
+        Header(field_span(block, 157, 100)?)
+    }
+    if extended {
+        size = preferred(r.state.walk.pax.size, r.state.walk.global.size, size)
+        link_source = preferred_source(
+            r.state.walk.pax.link_name,
+            r.state.walk.global.link_name,
+            link_source,
+        )
+    }
+    let link_name = match link_source {
+        Header(span) => list.slice(block, span.start, span.end),
+        Scratch(span) => list.slice(r.state.scratch, span.start, span.end),
+        Global(span) => list.slice(r.state.global_scratch, span.start, span.end),
+    }
+    let kind: limits.Kind = match block[156] {
+        0 => Regular,
+        48 => Regular,
+        53 => Folder,
+        50 => SymbolicLink,
+        _ => return Error(Unsupported),
+    }
+    if name[list.len(name) - 1] == 47 && kind != Folder {
+        return Error(UnsafePath)
+    }
+    if kind == SymbolicLink {
+        limits.link(link_name, r.state.walk.depth)?
+    } else if list.len(link_name) != 0 {
+        return Error(Invalid)
+    }
+    if kind != Regular && size != 0 || n.bad != 0 {
+        return Error(Invalid)
+    }
+    let mut mtime = Time(seconds: int.narrow(n.seconds), nanos: 0)
+    if extended {
+        mtime = preferred(r.state.walk.pax.mtime, r.state.walk.global.mtime, mtime)
+    }
+    let uname_span = if plain {
+        Span(start: 0, end: 0)
+    } else {
+        field_span(block, 265, 32)?
+    }
+    let gname_span = if plain {
+        Span(start: 0, end: 0)
+    } else {
+        field_span(block, 297, 32)?
+    }
+    let uname = list.slice(block, uname_span.start, uname_span.end)
+    let gname = list.slice(block, gname_span.start, gname_span.end)
+    let left = r.state.walk.size - r.state.walk.at
+    if size > left || padding(size) > left - size {
+        return Error(Truncated)
+    }
+    limits.entry(mut r.state.walk.budget, size)?
+    if size != 0 {
+        r.state.walk.left = size
+        r.state.walk.part = Body
+    }
+    if r.state.walk.pending {
+        r.state.walk.pax = empty_pax()
+        r.state.walk.pending = false
+    }
+    Ok(Some(Entry(
+        name: view name,
+        kind: kind,
+        size: size,
+        link_name: view link_name,
+        mode: n.mode,
+        uid: n.uid,
+        gid: n.gid,
+        uname: view uname,
+        gname: view gname,
+        mtime: mtime,
+    )))
 }
 
 /// The body of the member that `next` returned last, borrowed from the input.
 pub fn body(r: Reader) -> View[Bytes] in source(r) {
-    let n = if r.walk.part == Body {
-        r.walk.left
+    let n = if r.state.walk.part == Body {
+        r.state.walk.left
     } else {
         0
     }
-    list.slice(r.data, r.walk.at, r.walk.at + n)
+    list.slice(r.data, r.state.walk.at, r.state.walk.at + n)
 }
 
 /// Read source ranges in increasing order and emit a header followed by body chunks.
@@ -919,30 +917,27 @@ pub fn stream(
     receive: scoped fn(Entry) -> Result[(), limits.Error] waits,
     receive_data: scoped fn(View[Bytes]) -> Result[(), limits.Error] waits,
 ) -> Result[(), limits.Error] waits {
-    let empty: Bytes = list.new()
-    let mut r = Reader(
-        data: view empty,
-        stream_data: list.new(),
-        streaming: true,
-        walk: new_walk(size, caps, depth)?,
-        scratch: list.new(),
-        global_scratch: list.new(),
-    )
-    while let Some(n) = want(mut r.walk)? {
-        let mut data = source(r.walk.at, n)?
+    let mut state = new_state(size, caps, depth)?
+    while let Some(n) = want(mut state.walk)? {
+        let mut data = source(state.walk.at, n)?
         if list.len(data) != n {
             return Error(Truncated)
         }
-        if r.walk.part == Body {
-            let body = order.min(r.walk.left, CHUNK)
+        if state.walk.part == Body {
+            let body = order.min(state.walk.left, n)
             let clean = zeros(list.slice(data, body, n))
             list.truncate(mut data, body)
             receive_data(view data)?
-            feed_body(mut r.walk, clean)?
+            feed_body(mut state.walk, n, body, clean)?
         } else {
-            r.stream_data = take data
-            if let Some(m) = feed(mut r, n)? {
-                receive(m)?
+            feed(mut state, data)?
+            if state.walk.part == MemberHeader {
+                let mut r = Reader(data: view data, state: take state)
+                if let Some(m) = next(mut r)? {
+                    receive(m)?
+                }
+                let Reader(state: take advanced, ..) = take r
+                state = take advanced
             }
         }
     }

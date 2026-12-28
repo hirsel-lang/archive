@@ -139,7 +139,11 @@ fn short_lanes(data: Bytes, at: u64, n: u64) -> Simd[u8, 16] {
 /// Path components are byte-exact. Reject drive and stream specifiers as
 /// well as components Win32 would turn into parent-directory references.
 pub fn path(name: Bytes, max_depth: u64) -> Result[(), Error] {
-    let n = list.len(name)
+    path_prefix(name, list.len(name), max_depth)
+}
+
+// The enclosing header can supply a whole last vector. Ignore every byte past n.
+pkg fn path_prefix(name: Bytes, n: u64, max_depth: u64) -> Result[(), Error] {
     if n == 0 || name[0] == b'/' {
         return Error(UnsafePath)
     }
@@ -149,14 +153,19 @@ pub fn path(name: Bytes, max_depth: u64) -> Result[(), Error] {
     let mut at = 0u64
     while at < n {
         let k = order.min(n - at, 16)
-        let v = short_lanes(name, at, k)
-        let slash: u64 = simd.bitmask(simd.eq(v, simd.splat(b'/')))
+        let v: Simd[u8, 16] = if list.len(name) - at >= 16 {
+            list.lanes(name, at)
+        } else {
+            short_lanes(name, at, k)
+        }
+        let mask = (1u64 << k) - 1
+        let slash: u64 = simd.bitmask(simd.eq(v, simd.splat(b'/'))) & mask
         // A component may not end in a dot or a space.
         let soft: u64 = simd.bitmask(simd.eq(v, simd.splat(b'.')) | simd.eq(v, simd.splat(b' ')))
         let bad: u64 = simd.bitmask(
             simd.eq(v, simd.splat(0)) | simd.eq(v, simd.splat(92)) | simd.eq(v, simd.splat(b':')),
         )
-        let wrong = (bad & ((1 << k) - 1)) | (slash & (((slash | soft) << 1) | closed))
+        let wrong = (bad & mask) | (slash & (((slash | soft) << 1) | closed))
         if wrong != 0 {
             // Components before the wrong one may already be too many.
             depth += int.widen(int.count_ones(slash & (wrong - 1) & ~wrong))
