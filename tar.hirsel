@@ -20,9 +20,11 @@ pub type Member {
 }
 
 // Metadata lent by a reader. Text fields point into the input or the reader's
-// reusable PAX/join buffer and cannot outlive the next call to `next`.
+// reusable PAX/join buffer and cannot outlive the callback.
 pub scoped type Entry {
     name: View[Bytes],
+    // The resolved bytes are valid UTF-8. Invalid text remains available as bytes.
+    name_utf8: bool,
     kind: limits.Kind,
     size: u64,
     link_name: View[Bytes],
@@ -65,13 +67,10 @@ type Walk {
     pending: bool,
     // Some global extended header came before.
     shared: bool,
-    plain: bool,
-    numbers: Numbers,
 }
 
 type Part: key =
     Header
-    | MemberHeader
     | SecondZero
     | Trailer
     | LocalRecords
@@ -165,25 +164,20 @@ fn field_end(block: Bytes, start: u64, width: u64) -> Result[u64, limits.Error] 
     Ok(stop)
 }
 
-// field_end for the 100-byte name at the start of the header.
-fn name_end(block: Bytes) -> Result[u64, limits.Error] {
-    let zero: Simd[u8, 32] = simd.splat(0)
-    let a: Simd[u8, 32] = list.lanes(block, 0)
-    let b: Simd[u8, 32] = list.lanes(block, 32)
-    let low: u64 = int.widen(simd.bitmask(simd.eq(a, zero)))
-    let high: u64 = int.widen(simd.bitmask(simd.eq(b, zero)))
-    let nuls = low | (high << 32)
-    if nuls == 0 {
-        return field_end(block, 0, 100)
+// A name is a run of nonzero bytes followed only by NULs.
+// Return a length outside the field on malformed input. PAX headers ignore this field.
+fn scanned_name(lo: u64, hi: u64) -> u64 {
+    if lo != 0 {
+        if hi != 0xfffffffff || (lo | int.wrapping_sub(lo, 1)) != 0xffffffffffffffff {
+            return 101
+        }
+        return int.widen(int.trailing_zeros(lo))
     }
-    let stop: u64 = int.widen(int.trailing_zeros(nuls))
-    let c: Simd[u8, 32] = list.lanes(block, 64)
-    let d: Simd[u8, 32] = list.lanes(block, 68)
-    if nuls >> stop != 0xffffffffffffffff >> stop
-        || simd.bitmask(simd.eq(c | d, zero)) != 0xffffffff {
-        return Error(Invalid)
+    let tail = hi | 0xfffffff000000000
+    if (tail | (tail - 1)) != 0xffffffffffffffff {
+        return 101
     }
-    Ok(stop)
+    64 + int.widen(int.trailing_zeros(tail))
 }
 
 fn field(block: Bytes, start: u64, width: u64) -> Result[Bytes, limits.Error] {
@@ -347,28 +341,60 @@ fn pair_sum(pairs: u64) -> u64 {
 type Scan {
     // Where the eight checksum bytes count as spaces.
     sum: u64,
-    // Whether there is no link name (157..257), owner name (265..329) or name prefix (345..500).
+    name_end: u64,
+    // Whether the link, owner names and prefix are all empty.
     plain: bool,
+    ascii: bool,
 }
 
 fn scan_header(block: Bytes) -> Scan {
     let zero: Simd[u8, 32] = simd.splat(0)
     let mut total: Simd[u64, 4] = simd.splat(0)
     let mut any: Simd[u8, 32] = simd.splat(0)
+    let mut high: Simd[u8, 32] = simd.splat(0)
     let extra = bytebuf.as_bytes(EXTRA)
+    let first = list.slice(block, 0, 128)
+    let second = list.slice(block, 128, 256)
+    let third = list.slice(block, 256, 384)
+    let fourth = list.slice(block, 384, 512)
+    let second_mask = list.slice(extra, 128, 256)
+    let third_mask = list.slice(extra, 256, 384)
+    let fourth_mask = list.slice(extra, 384, 512)
+    // Shift four NUL masks through two words, then keep the 100 name bits.
+    let mut lo = 0u64
+    let mut hi = 0u64
     let mut at = 0u64
-    while at < 512 {
-        let v: Simd[u8, 32] = list.lanes(block, at)
-        let text: Simd[u8, 32] = list.lanes(extra, at)
-        total = simd.wrapping_add(total, simd.sad_u8(v, zero))
-        any = any | (v & text)
+    while at < 128 {
+        let a: Simd[u8, 32] = list.lanes(first, at)
+        high = high | a
+        total = simd.wrapping_add(total, simd.sad_u8(a, zero))
+        lo = (lo >> 32) | (hi << 32)
+        hi = (hi >> 32) | (simd.bitmask(simd.eq(a, zero)) << 32)
+        let b: Simd[u8, 32] = list.lanes(second, at)
+        high = high | b
+        total = simd.wrapping_add(total, simd.sad_u8(b, zero))
+        any = any | (b & list.lanes(second_mask, at))
+        let c: Simd[u8, 32] = list.lanes(third, at)
+        high = high | c
+        total = simd.wrapping_add(total, simd.sad_u8(c, zero))
+        any = any | (c & list.lanes(third_mask, at))
+        let d: Simd[u8, 32] = list.lanes(fourth, at)
+        high = high | d
+        total = simd.wrapping_add(total, simd.sad_u8(d, zero))
+        any = any | (d & list.lanes(fourth_mask, at))
         at += 32
     }
+    hi &= 0xfffffffff
     let stored = pair_sum(byte_pairs(list.word_le(block, 148)))
     let mut sums: Inline[u64, 4] = [0; 4]
     inline.set_lanes(mut sums, 0, total)
     let sum = sums[0] + sums[1] + sums[2] + sums[3]
-    Scan(sum: sum + 8 * 32 - stored, plain: simd.bitmask(simd.eq(any, zero)) == 0xffffffff)
+    Scan(
+        ascii: simd.bitmask(high) == 0,
+        name_end: scanned_name(lo, hi),
+        sum: sum + 8 * 32 - stored,
+        plain: simd.bitmask(simd.eq(any, zero)) == 0xffffffff,
+    )
 }
 
 fn decimal(data: Bytes, lo: u64, hi: u64, max: u64) -> Result[u64, limits.Error] {
@@ -601,8 +627,6 @@ fn new_walk(size: u64, caps: limits.Limits, depth: u64) -> Result[Walk, limits.E
         global: empty_pax(),
         pending: false,
         shared: false,
-        plain: false,
-        numbers: Numbers(size: 0, mode: 0, uid: 0, gid: 0, seconds: 0, sum: 0, bad: 0),
     ))
 }
 
@@ -624,7 +648,6 @@ fn want(mut w: Walk) -> Result[Option[u64], limits.Error] {
             }
             order.min(w.size - w.at, CHUNK)
         },
-        MemberHeader => fail("a member is already ready"),
         Done => return Ok(None()),
     }
     if n > w.size - w.at {
@@ -655,23 +678,10 @@ fn feed_body(mut w: Walk, n: u64, body: u64, clean: bool) -> Result[(), limits.E
     Ok(())
 }
 
-// A header is ready for member validation only after all preceding ranges.
+// Advance past a non-header, non-body range.
 fn feed(mut r: State, data: Bytes) -> Result[(), limits.Error] {
     r.walk.at += list.len(data)
     match r.walk.part {
-        Header => {
-            if zeros(data) {
-                if r.walk.pending {
-                    return Error(Invalid)
-                }
-                r.walk.part = SecondZero
-                return Ok(())
-            }
-            if !r.walk.pending && !list.is_empty(r.scratch) {
-                list.clear(mut r.scratch)
-            }
-            return feed_header(mut r.walk, data)
-        },
         LocalRecords => {
             // One extended header per member: readers disagree on which of several wins.
             if r.walk.pending {
@@ -699,7 +709,7 @@ fn feed(mut r: State, data: Bytes) -> Result[(), limits.Error] {
             }
             r.walk.part = Header
         },
-        Body | MemberHeader | Done => fail("a body has no header"),
+        Body | Header | Done => fail("unexpected TAR range"),
     }
     Ok(())
 }
@@ -712,7 +722,23 @@ fn after_records(w: Walk) -> Part {
     }
 }
 
-fn feed_header(mut w: Walk, block: Bytes) -> Result[(), limits.Error] {
+fn feed_header(
+    mut state: State,
+    block: Bytes,
+    rest: Bytes,
+    receive: scoped fn(Entry, View[Bytes]) -> Result[(), limits.Error] waits,
+) -> Result[bool, limits.Error] waits {
+    state.walk.at += 512
+    if block[0] == 0 && zeros(block) {
+        if state.walk.pending {
+            return Error(Invalid)
+        }
+        state.walk.part = SecondZero
+        return Ok(false)
+    }
+    if !state.walk.pending && !list.is_empty(state.scratch) {
+        list.clear(mut state.scratch)
+    }
     let n = header_numbers(block)
     let scan = scan_header(block)
     if n.bad & BAD_SUM != 0 {
@@ -729,21 +755,19 @@ fn feed_header(mut w: Walk, block: Bytes) -> Result[(), limits.Error] {
         if n.bad & BAD_SIZE != 0 {
             return Error(Invalid)
         }
-        if n.size > w.entry_bytes {
+        if n.size > state.walk.entry_bytes {
             return Error(EntryLimit)
         }
-        w.left = n.size
-        w.part = if marker == 120 {
+        state.walk.left = n.size
+        state.walk.part = if marker == 120 {
             LocalRecords
         } else {
             GlobalRecords
         }
-        return Ok(())
+        return Ok(false)
     }
-    w.part = MemberHeader
-    w.plain = scan.plain
-    w.numbers = n
-    Ok(())
+    member(mut state, block, n, scan, rest, receive)?
+    Ok(true)
 }
 
 /// Open immutable input. Bodies stay in it, so nothing copies them.
@@ -759,151 +783,204 @@ fn new_state(size: u64, caps: limits.Limits, depth: u64) -> Result[State, limits
     Ok(State(walk: new_walk(size, caps, depth)?, scratch: list.new(), global_scratch: list.new()))
 }
 
-/// The next member, or None after the end blocks. Checks the body before it is passed, so
-/// commit effects only once this returns None.
-pub fn next(mut r: Reader) -> Result[Option[Entry], limits.Error] in r {
-    // A stream lends only the header at offset zero. A cursor advances to it here.
-    let mut at = 0u64
-    while r.state.walk.part != MemberHeader {
-        let Some(n) = want(mut r.state.walk)? else {
-            return Ok(None())
-        }
-        at = r.state.walk.at
-        let data = list.slice(r.data, at, at + n)
-        if r.state.walk.part == Body {
-            let body = order.min(r.state.walk.left, n)
-            feed_body(mut r.state.walk, n, body, zeros(list.slice(data, body, n)))?
-        } else {
-            feed(mut r.state, data)?
-        }
+type Details {
+    name: Source,
+    link: Source,
+    size: u64,
+    mtime: Time,
+}
+
+fn resolve_fields(
+    mut state: State,
+    block: Bytes,
+    n: Numbers,
+    end: u64,
+    mut details: Details,
+) -> Result[(), limits.Error] {
+    let prefix_end = field_end(block, 345, 155)?
+    if end > 100 {
+        return Error(Invalid)
     }
-    r.state.walk.part = Header
-    let block = list.slice(r.data, at, at + 512)
-    let plain = r.state.walk.plain
-    let n = view r.state.walk.numbers
-    let extended = r.state.walk.pending || r.state.walk.shared
-    let prefix_end = if plain {
-        345u64
-    } else {
-        field_end(block, 345, 155)?
-    }
-    let raw_name = Span(start: 0, end: name_end(block)?)
-    let mut name_source = Header(raw_name)
-    if extended {
-        name_source = preferred_source(r.state.walk.pax.path, r.state.walk.global.path, name_source)
-    }
+    let mut name_source = preferred_source(
+        state.walk.pax.path,
+        state.walk.global.path,
+        details.name,
+    )
     let join = match name_source {
         Header(_) => prefix_end != 345,
         Scratch(_) | Global(_) => false,
     }
     if join {
-        let start = list.len(r.state.scratch)
-        list.append(mut r.state.scratch, list.slice(block, 345, prefix_end))
-        list.push(mut r.state.scratch, b'/')
-        list.append(mut r.state.scratch, list.slice(block, raw_name.start, raw_name.end))
-        name_source = Scratch(Span(start: start, end: list.len(r.state.scratch)))
+        let start = list.len(state.scratch)
+        list.append(mut state.scratch, list.slice(block, 345, prefix_end))
+        list.push(mut state.scratch, b'/')
+        list.append(mut state.scratch, list.slice(block, 0, end))
+        name_source = Scratch(Span(start: start, end: list.len(state.scratch)))
     }
     let name = match name_source {
         Header(span) => list.slice(block, span.start, span.end),
-        Scratch(span) => list.slice(r.state.scratch, span.start, span.end),
-        Global(span) => list.slice(r.state.global_scratch, span.start, span.end),
+        Scratch(span) => list.slice(state.scratch, span.start, span.end),
+        Global(span) => list.slice(state.global_scratch, span.start, span.end),
     }
     if let Header(span) = name_source {
-        limits.path_prefix(block, span.end, r.state.walk.depth)?
+        limits.path_prefix(block, span.end, state.walk.depth)?
     } else {
-        limits.path(name, r.state.walk.depth)?
+        limits.path(name, state.walk.depth)?
     }
     if n.bad & BAD_SIZE != 0 {
         return Error(Invalid)
     }
-    let mut size = n.size
-    let mut link_source = if plain {
-        Header(Span(start: 0, end: 0))
+
+    details.name = name_source
+    details
+        .link = preferred_source(
+        state.walk.pax.link_name,
+        state.walk.global.link_name,
+        Header(field_span(block, 157, 100)?),
+    )
+    details.size = preferred(state.walk.pax.size, state.walk.global.size, details.size)
+    details.mtime = preferred(state.walk.pax.mtime, state.walk.global.mtime, details.mtime)
+    Ok(())
+}
+
+/// Lend the next entry and its entire body to receive, or return false at the end.
+/// Always finish the walk before committing effects. Padding is checked on advance.
+pub fn next(
+    mut r: Reader,
+    receive: scoped fn(Entry, View[Bytes]) -> Result[(), limits.Error] waits,
+) -> Result[bool, limits.Error] waits {
+    // The full extent was checked before lending the body. Only its final
+    // padding needs to be read, but each skipped range still costs a step.
+    while r.state.walk.part == Body {
+        let n = order.min(r.state.walk.left, CHUNK)
+        if !limits.spend(mut r.state.walk.budget) {
+            return Error(StepLimit)
+        }
+        let end = r.state.walk.at + n
+        let pad = padding(n)
+        feed_body(
+            mut r.state.walk,
+            n + pad,
+            n,
+            pad == 0 || zeros(list.slice(r.data, end, end + pad)),
+        )?
+    }
+    while let Some(n) = want(mut r.state.walk)? {
+        let start = r.state.walk.at
+        let end = start + n
+        let data = list.slice(r.data, start, end)
+        if r.state.walk.part == Header {
+            let rest = list.slice(r.data, end, list.len(r.data))
+            if feed_header(mut r.state, data, rest, receive)? {
+                return Ok(true)
+            }
+        } else {
+            feed(mut r.state, data)?
+        }
+    }
+    Ok(false)
+}
+
+fn member(
+    mut state: State,
+    block: Bytes,
+    n: Numbers,
+    scan: Scan,
+    rest: Bytes,
+    receive: scoped fn(Entry, View[Bytes]) -> Result[(), limits.Error] waits,
+) -> Result[(), limits.Error] waits {
+    let end = scan.name_end
+    let plain = scan.plain
+    let extended = state.walk.pending || state.walk.shared
+    let empty = Span(start: 0, end: 0)
+    let mut details = Details(
+        name: Header(Span(start: 0, end: end)),
+        link: Header(empty),
+        size: n.size,
+        mtime: Time(seconds: int.narrow(n.seconds), nanos: 0),
+    )
+    if plain && !extended {
+        if end > 100 {
+            return Error(Invalid)
+        }
+        limits.path_prefix(block, end, state.walk.depth)?
+        if n.bad & BAD_SIZE != 0 {
+            return Error(Invalid)
+        }
     } else {
-        Header(field_span(block, 157, 100)?)
+        resolve_fields(mut state, block, n, end, mut details)?
     }
-    if extended {
-        size = preferred(r.state.walk.pax.size, r.state.walk.global.size, size)
-        link_source = preferred_source(
-            r.state.walk.pax.link_name,
-            r.state.walk.global.link_name,
-            link_source,
-        )
-    }
-    let link_name = match link_source {
+    let size = details.size
+    let name = match details.name {
         Header(span) => list.slice(block, span.start, span.end),
-        Scratch(span) => list.slice(r.state.scratch, span.start, span.end),
-        Global(span) => list.slice(r.state.global_scratch, span.start, span.end),
+        Scratch(span) => list.slice(state.scratch, span.start, span.end),
+        Global(span) => list.slice(state.global_scratch, span.start, span.end),
+    }
+    let link_name = match details.link {
+        Header(span) => list.slice(block, span.start, span.end),
+        Scratch(span) => list.slice(state.scratch, span.start, span.end),
+        Global(span) => list.slice(state.global_scratch, span.start, span.end),
     }
     let kind: limits.Kind = match block[156] {
-        0 => Regular,
-        48 => Regular,
+        0 | 48 => Regular,
         53 => Folder,
         50 => SymbolicLink,
         _ => return Error(Unsupported),
     }
-    if name[list.len(name) - 1] == 47 && kind != Folder {
+    if name[list.len(name) - 1] == b'/' && kind != Folder {
         return Error(UnsafePath)
     }
     if kind == SymbolicLink {
-        limits.link(link_name, r.state.walk.depth)?
+        limits.link(link_name, state.walk.depth)?
     } else if list.len(link_name) != 0 {
         return Error(Invalid)
     }
     if kind != Regular && size != 0 || n.bad != 0 {
         return Error(Invalid)
     }
-    let mut mtime = Time(seconds: int.narrow(n.seconds), nanos: 0)
-    if extended {
-        mtime = preferred(r.state.walk.pax.mtime, r.state.walk.global.mtime, mtime)
-    }
-    let uname_span = if plain {
-        Span(start: 0, end: 0)
+    let uname_end = if plain {
+        265u64
     } else {
-        field_span(block, 265, 32)?
+        field_end(block, 265, 32)?
     }
-    let gname_span = if plain {
-        Span(start: 0, end: 0)
+    let gname_end = if plain {
+        297u64
     } else {
-        field_span(block, 297, 32)?
+        field_end(block, 297, 32)?
     }
-    let uname = list.slice(block, uname_span.start, uname_span.end)
-    let gname = list.slice(block, gname_span.start, gname_span.end)
-    let left = r.state.walk.size - r.state.walk.at
+    let uname = list.slice(block, 265, uname_end)
+    let gname = list.slice(block, 297, gname_end)
+    let left = state.walk.size - state.walk.at
     if size > left || padding(size) > left - size {
         return Error(Truncated)
     }
-    limits.entry(mut r.state.walk.budget, size)?
+    limits.entry(mut state.walk.budget, size)?
     if size != 0 {
-        r.state.walk.left = size
-        r.state.walk.part = Body
+        state.walk.left = size
+        state.walk.part = Body
     }
-    if r.state.walk.pending {
-        r.state.walk.pax = empty_pax()
-        r.state.walk.pending = false
+    if state.walk.pending {
+        state.walk.pax = empty_pax()
+        state.walk.pending = false
     }
-    Ok(Some(Entry(
-        name: view name,
-        kind: kind,
-        size: size,
-        link_name: view link_name,
-        mode: n.mode,
-        uid: n.uid,
-        gid: n.gid,
-        uname: view uname,
-        gname: view gname,
-        mtime: mtime,
-    )))
-}
-
-/// The body of the member that `next` returned last, borrowed from the input.
-pub fn body(r: Reader) -> View[Bytes] in source(r) {
-    let n = if r.state.walk.part == Body {
-        r.state.walk.left
-    } else {
-        0
-    }
-    list.slice(r.data, r.state.walk.at, r.state.walk.at + n)
+    // A cursor supplies the full remaining input. A stream lends just the header
+    // here and supplies the body separately, in bounded chunks.
+    receive(
+        Entry(
+            name: view name,
+            name_utf8: (scan.ascii && !extended) || string.is_utf8(name),
+            kind: kind,
+            size: size,
+            link_name: view link_name,
+            mode: n.mode,
+            uid: n.uid,
+            gid: n.gid,
+            uname: view uname,
+            gname: view gname,
+            mtime: details.mtime,
+        ),
+        list.slice(rest, 0, order.min(list.len(rest), size)),
+    )
 }
 
 /// Read source ranges in increasing order and emit a header followed by body chunks.
@@ -929,16 +1006,17 @@ pub fn stream(
             list.truncate(mut data, body)
             receive_data(view data)?
             feed_body(mut state.walk, n, body, clean)?
+        } else if state.walk.part == Header {
+            let _ = feed_header(
+                mut state,
+                data,
+                list.slice(data, 0, 0),
+                scoped fn(m: Entry, _body: View[Bytes]) -> Result[(), limits.Error] waits {
+                    receive(m)
+                },
+            )?
         } else {
             feed(mut state, data)?
-            if state.walk.part == MemberHeader {
-                let mut r = Reader(data: view data, state: take state)
-                if let Some(m) = next(mut r)? {
-                    receive(m)?
-                }
-                let Reader(state: take advanced, ..) = take r
-                state = take advanced
-            }
         }
     }
     Ok(())

@@ -1,20 +1,32 @@
 # Archive
 
-`tar.reader` opens immutable input without copying body bytes. Repeated `tar.next`
-calls each return a validated borrowed `tar.Entry`. Its text fields point into the
-input or the reader's reusable PAX storage and cannot be kept across the next call.
-`tar.body` borrows the last member's bytes from the input. A body's range is checked
-before its entry is returned, with NUL padding checked by the following `tar.next`.
-`tar.stream` applies the same parser to contiguous source ranges and invokes one
-callback for headers and a second callback for body chunks. A body view ends when
-the data callback returns.
+`tar.reader` opens immutable input. Call `tar.next(mut reader, receive)` until
+it returns `Ok(false)`. Each `Ok(true)` means the callback received one validated
+`tar.Entry` and a view of its entire body, including a zero-length view for an
+empty file. The entry and body are borrowed only for the call. Padding is
+checked on the following advance, so finish the walk before committing effects.
+`tar.stream` uses the same parser with separate entry and body chunk callbacks
+for sources that supply contiguous ranges.
 
-`tar.write` sorts names by unsigned byte order. For each range of a body it calls
-`source` with the member's index in the original input list, the offset, the length and
-a function that takes exactly those bytes. The writer gathers headers and padding in
-a 32 KiB buffer and passes body ranges and PAX records directly to the sink. Each
-piece is lent only for the call. The writer never holds the whole archive and returns
-its size. An error can leave part of an archive in the sink.
+`Entry.name` preserves the exact path bytes even for names outside UTF-8.
+`Entry.name_utf8` tells whether the resolved path is valid UTF-8, including
+any USTAR prefix or PAX replacement. A byte-oriented consumer can copy the
+validated bytes directly. A consumer that requires text can reject a false
+result without losing the original name.
+
+`tar.write(members, caps, source, mut output, drain)` sorts names by unsigned
+byte order and appends the archive to the caller's byte list. For each body
+range, `source` gets the original member index, offset, length and a function
+to call exactly once with the requested bytes. The result is the archive
+size, excluding any original contents of `output`.
+
+To keep the archive, leave the list unchanged in `drain` and return `Ok(())`.
+For streaming, start with an empty list, consume the whole list on each call,
+then clear it before returning success. A pending group of headers and padding
+or a body range takes at most 32 KiB. An extended header's PAX records can
+take up to the entry limit. On refusal leave the list unchanged. The writer
+removes unaccepted bytes, stops output and returns the first error. Earlier
+accepted output may be a partial archive.
 
 `tar.file` sets mode 0644, zero ownership and empty owner names. Supply the mtime explicitly. The reader
 and writer accept USTAR and PAX path, linkpath, size and nanosecond mtime.

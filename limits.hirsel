@@ -147,6 +147,27 @@ pkg fn path_prefix(name: Bytes, n: u64, max_depth: u64) -> Result[(), Error] {
     if n == 0 || name[0] == b'/' {
         return Error(UnsafePath)
     }
+    if n <= 16 {
+        let v: Simd[u8, 16] = if list.len(name) >= 16 {
+            list.lanes(name, 0)
+        } else {
+            short_lanes(name, 0, n)
+        }
+        let mask = (1u64 << n) - 1
+        let slash = simd.bitmask(simd.eq(v, simd.splat(b'/'))) & mask
+        let soft = simd.bitmask(simd.eq(v, simd.splat(b'.')) | simd.eq(v, simd.splat(b' ')))
+        let bad = simd.bitmask(
+            simd.eq(v, simd.splat(0)) | simd.eq(v, simd.splat(92)) | simd.eq(v, simd.splat(b':')),
+        )
+        let wrong = (bad & mask) | (slash & ((slash | soft) << 1)) | (soft & (1u64 << (n - 1)))
+        if wrong == 0 {
+            let components = slash | (1u64 << (n - 1))
+            if int.widen(int.count_ones(components)) > max_depth {
+                return Error(DepthLimit)
+            }
+            return Ok(())
+        }
+    }
     let mut depth = 0u64
     // Whether a slash at the start of this chunk would close a component that may not end there.
     let mut closed = 0u64

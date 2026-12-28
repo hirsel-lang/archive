@@ -29,16 +29,16 @@ fn octal_tail(value: u64) -> u64 {
     ((value >> 6) & 7) | ((value & 56) << 5) | ((value & 7) << 16) | 0x303030
 }
 
-// Gather headers and padding. Body ranges pass directly from the source to the sink.
+// At most this many header and padding bytes wait for a drain.
 const FILL: u64 = 32768
 
-// The finished part of the archive waits in buffer[0 .. used].
 type Fill {
     buffer: Bytes,
-    used: u64,
+    // Output before this offset has already been accepted.
+    start: u64,
     // Bytes that input_bytes still allows.
     room: u64,
-    budget: limits.Budget,
+    steps: u64,
 }
 
 // Charge n bytes and one step.
@@ -46,9 +46,10 @@ fn admit(mut f: Fill, n: u64) -> Result[(), limits.Error] {
     if n > f.room {
         return Error(InputLimit)
     }
-    if !limits.spend(mut f.budget) {
+    if f.steps == 0 {
         return Error(StepLimit)
     }
+    f.steps -= 1
     f.room -= n
     Ok(())
 }
@@ -170,14 +171,13 @@ fn validate_member(m: Member, caps: limits.Limits) -> Result[(), limits.Error] {
     Ok(())
 }
 
-// Pass on what is gathered, so that the next bytes fit.
 fn flush(
     mut f: Fill,
-    sink: scoped fn(Bytes) -> Result[(), limits.Error] waits,
+    drain: scoped fn(mut Bytes) -> Result[(), limits.Error] waits,
 ) -> Result[(), limits.Error] waits {
-    if f.used != 0 {
-        sink(list.slice(f.buffer, 0, f.used))?
-        f.used = 0
+    if list.len(f.buffer) != f.start {
+        drain(mut f.buffer)?
+        f.start = list.len(f.buffer)
     }
     Ok(())
 }
@@ -185,26 +185,25 @@ fn flush(
 fn put(
     mut f: Fill,
     data: Bytes,
-    sink: scoped fn(Bytes) -> Result[(), limits.Error] waits,
+    drain: scoped fn(mut Bytes) -> Result[(), limits.Error] waits,
 ) -> Result[(), limits.Error] waits {
-    admit(mut f, list.len(data))?
-    flush(mut f, sink)?
-    sink(data)
+    flush(mut f, drain)?
+    list.append(mut f.buffer, data)
+    drain(mut f.buffer)?
+    f.start = list.len(f.buffer)
+    Ok(())
 }
 
-// n is at most two blocks.
 fn put_zeros(
     mut f: Fill,
     n: u64,
-    sink: scoped fn(Bytes) -> Result[(), limits.Error] waits,
+    drain: scoped fn(mut Bytes) -> Result[(), limits.Error] waits,
 ) -> Result[(), limits.Error] waits {
     if n != 0 {
-        admit(mut f, n)?
-        if n > FILL - f.used {
-            flush(mut f, sink)?
+        if list.len(f.buffer) - f.start > FILL - n {
+            flush(mut f, drain)?
         }
-        list.fill_slice(mut f.buffer, f.used, n, 0)
-        f.used += n
+        list.fill(mut f.buffer, n, 0)
     }
     Ok(())
 }
@@ -223,15 +222,14 @@ fn put_header(
     mut f: Fill,
     m: Member,
     x: Fields,
-    sink: scoped fn(Bytes) -> Result[(), limits.Error] waits,
+    drain: scoped fn(mut Bytes) -> Result[(), limits.Error] waits,
 ) -> Result[(), limits.Error] waits {
     admit(mut f, 512)?
-    if 512 > FILL - f.used {
-        flush(mut f, sink)?
+    if list.len(f.buffer) - f.start > FILL - 512 {
+        flush(mut f, drain)?
     }
-    let at = f.used
-    f.used += 512
-    list.fill_slice(mut f.buffer, at, 512, 0)
+    let at = list.len(f.buffer)
+    list.fill(mut f.buffer, 512, 0)
     list.copy_from_slice(mut f.buffer, at, x.name)
     let mode = octal_digits(m.mode) >> 8
     let uid = octal_digits(m.uid) >> 8
@@ -278,7 +276,7 @@ fn put_member(
     mut f: Fill,
     m: Member,
     caps: limits.Limits,
-    sink: scoped fn(Bytes) -> Result[(), limits.Error] waits,
+    drain: scoped fn(mut Bytes) -> Result[(), limits.Error] waits,
 ) -> Result[(), limits.Error] waits {
     let marker: u8 = match m.kind {
         Regular => b'0',
@@ -289,7 +287,7 @@ fn put_member(
     let split = ustar_split(m.name)
     let timed = m.mtime.nanos == 0 && m.mtime.seconds >= 0 && m.mtime.seconds <= 0x1ffffffff
     if split == None() || list.len(m.link_name) > 100 || m.size > OCTAL_11 || !timed {
-        return put_extended(mut f, m, marker, split, timed, caps, sink)
+        return put_extended(mut f, m, marker, split, timed, caps, drain)
     }
     let (prefix, start) = match split {
         Some(at) if at != 0 => (at, at + 1),
@@ -306,7 +304,7 @@ fn put_member(
             size: m.size,
             seconds: int.narrow(m.mtime.seconds),
         ),
-        sink,
+        drain,
     )
 }
 
@@ -318,7 +316,7 @@ fn put_extended(
     split: Option[u64],
     timed: bool,
     caps: limits.Limits,
-    sink: scoped fn(Bytes) -> Result[(), limits.Error] waits,
+    drain: scoped fn(mut Bytes) -> Result[(), limits.Error] waits,
 ) -> Result[(), limits.Error] waits {
     let mut pax: Bytes = list.new()
     let (prefix, name): (Bytes, Bytes) = match split {
@@ -369,10 +367,14 @@ fn put_extended(
             size: pax_len,
             seconds: 0,
         ),
-        sink,
+        drain,
     )?
-    put(mut f, pax, sink)?
-    put_zeros(mut f, padding(pax_len), sink)?
+    admit(mut f, pax_len)?
+    put(mut f, pax, drain)?
+    if padding(pax_len) != 0 {
+        admit(mut f, padding(pax_len))?
+        put_zeros(mut f, padding(pax_len), drain)?
+    }
     put_header(
         mut f,
         m,
@@ -384,7 +386,7 @@ fn put_extended(
             size: size,
             seconds: seconds,
         ),
-        sink,
+        drain,
     )
 }
 
@@ -525,10 +527,12 @@ fn name_order(members: List[Member]) -> NameOrder {
 }
 
 /// Write members in lexical name order, with caller-supplied time and ownership, and return the
-/// size of the archive. Output reaches sink in order, in pieces that are only lent to it.
+/// size of the archive. Bytes are appended directly to output. Leave the list intact in drain
+/// to keep the archive, or consume it and clear it each time to bound the pending output.
+/// On refusal leave it unchanged. Only output accepted by earlier calls is retained.
 /// For each body range, source gets the original member index, the offset and length of the
 /// range, and a function to call once with exactly those bytes. An error can leave part of an
-/// archive in the sink.
+/// archive in output.
 pub fn write(
     members: List[Member],
     caps: limits.Limits,
@@ -538,7 +542,8 @@ pub fn write(
         u64,
         scoped fn(Bytes) -> Result[(), limits.Error] waits,
     ) -> Result[(), limits.Error] waits,
-    sink: scoped fn(Bytes) -> Result[(), limits.Error] waits,
+    mut output: Bytes,
+    drain: scoped fn(mut Bytes) -> Result[(), limits.Error] waits,
 ) -> Result[u64, limits.Error] waits {
     let mut budget = limits.new_budget(caps, 0, 0)?
     if list.len(members) > caps.entries {
@@ -550,11 +555,33 @@ pub fn write(
     }
     let names = name_order(members)
     let mut f = Fill(
-        buffer: list.filled(FILL, 0),
-        used: 0,
+        start: list.len(output),
+        buffer: replace(mut output, []),
         room: caps.input_bytes,
-        budget: take budget,
+        steps: caps.steps,
     )
+    let result = emit(mut f, members, names, caps, source, drain)
+    if let Error(_) = result {
+        list.truncate(mut f.buffer, f.start)
+    }
+    let Fill(buffer: take buffer, ..) = take f
+    output = take buffer
+    take result
+}
+
+fn emit(
+    mut f: Fill,
+    members: List[Member],
+    names: NameOrder,
+    caps: limits.Limits,
+    source: scoped fn(
+        u64,
+        u64,
+        u64,
+        scoped fn(Bytes) -> Result[(), limits.Error] waits,
+    ) -> Result[(), limits.Error] waits,
+    drain: scoped fn(mut Bytes) -> Result[(), limits.Error] waits,
+) -> Result[u64, limits.Error] waits {
     let mask = (1u64 << names.bits) - 1
     for i in 0u64 .. list.len(members) {
         if i == names.duplicate {
@@ -566,32 +593,70 @@ pub fn write(
             names.places[i] & mask
         }
         let m = view members[id]
-        put_member(mut f, m, caps, sink)?
+        put_member(mut f, m, caps, drain)?
+        let pad = padding(m.size)
+        let chunks = int.div_ceil(m.size, CHUNK)
+        let steps = if pad == 0 {
+            chunks
+        } else {
+            chunks + 1
+        }
+        // Charge an entire body only when all its ranges fit. Otherwise charge
+        // each piece at its original source or padding boundary.
+        let fits = m.size <= f.room && pad <= f.room - m.size && steps <= f.steps
+        if fits {
+            f.room -= m.size + pad
+            f.steps -= steps
+        }
         let mut at = 0u64
         while at < m.size {
             let n = order.min(m.size - at, CHUNK)
             let mut given = false
-            source(
+            let mut refused: Option[limits.Error] = None()
+            let supplied = source(
                 id,
                 at,
                 n,
                 scoped fn(data: Bytes) -> Result[(), limits.Error] waits {
+                    if let Some(e) = refused {
+                        return Error(clone(e))
+                    }
                     if given || list.len(data) != n {
+                        refused = Some(Truncated)
                         return Error(Truncated)
                     }
-                    put(mut f, data, sink)?
+                    if !fits {
+                        if let Error(e) = admit(mut f, n) {
+                            refused = Some(clone(e))
+                            return Error(take e)
+                        }
+                    }
+                    if let Error(e) = put(mut f, data, drain) {
+                        refused = Some(clone(e))
+                        return Error(take e)
+                    }
                     given = true
                     Ok(())
                 },
-            )?
+            )
+            if let Some(take e) = take refused {
+                return Error(take e)
+            }
+            supplied?
             if !given {
                 return Error(Truncated)
             }
             at += n
         }
-        put_zeros(mut f, padding(m.size), sink)?
+        if pad != 0 {
+            if !fits {
+                admit(mut f, pad)?
+            }
+            put_zeros(mut f, pad, drain)?
+        }
     }
-    put_zeros(mut f, 1024, sink)?
-    sink(list.slice(f.buffer, 0, f.used))?
+    admit(mut f, 1024)?
+    put_zeros(mut f, 1024, drain)?
+    flush(mut f, drain)?
     Ok(caps.input_bytes - f.room)
 }

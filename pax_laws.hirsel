@@ -36,6 +36,24 @@ fn tar_hot_path_differential() -> Result[(), String] {
         }
     }
 
+    for end in 0u64 .. 101 {
+        let mut block: Bytes = list.filled(512, 0)
+        list.fill_slice(mut block, 0, end, b'a')
+        block[100] = 48
+        let scan = scan_header(block)
+        if scan.name_end != end || !scan.ascii {
+            return Error("name length or ASCII classification")
+        }
+        for i in end + 1 .. 100 {
+            block[i] = 128
+            let broken = scan_header(block)
+            if broken.name_end <= 100 || broken.ascii {
+                return Error("non-ASCII after a terminating NUL")
+            }
+            block[i] = 0
+        }
+    }
+
     for field in 0u64 .. 5 {
         // Seven or eleven digits and a terminator, with one byte replaced. The other fields hold
         // usual numbers.

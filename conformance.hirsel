@@ -35,8 +35,8 @@ fn written_tar(reverse: bool) -> Bytes waits {
             }
             put(list.slice(data, at, at + n))
         },
-        scoped fn(data: Bytes) -> Result[(), limits.Error] {
-            list.append(mut output, data)
+        mut output,
+        scoped fn(mut _bytes: Bytes) -> Result[(), limits.Error] {
             Ok(())
         },
     ))
@@ -266,6 +266,33 @@ fn refusals(inflated: Bytes, nested: Bytes) waits {
     check(local_result(short) == Error(Truncated), "ZIP short body")
 }
 
+fn tar_refusal() waits {
+    let member = tar.file(b"a", 1, tar.Time(seconds: 0, nanos: 0))
+    let mut output: Bytes = b"prefix"
+    let mut calls = 0u64
+    let result = tar.write(
+        [take member],
+        limits.defaults(),
+        scoped fn(
+            _index: u64,
+            _at: u64,
+            _count: u64,
+            put: scoped fn(Bytes) -> Result[(), limits.Error] waits,
+        ) -> Result[(), limits.Error] waits {
+            check(put(b"x") == Error(Missing), "first drain refusal")
+            check(put(b"y") == Error(Missing), "refusal must stop output")
+            Ok(())
+        },
+        mut output,
+        scoped fn(mut data: Bytes) -> Result[(), limits.Error] {
+            calls += 1
+            check(list.len(data) == 518, "only the header may be offered")
+            Error(Missing)
+        },
+    )
+    check(result == Error(Missing) && calls == 1 && output == b"prefix", "unaccepted header")
+}
+
 @test
 fn archive_conformance() -> Result[(), ()] waits {
     read_tar(gnu_ustar_tar(), b"a.txt", fixture_text(), 0, 0)
@@ -304,6 +331,7 @@ fn archive_conformance() -> Result[(), ()] waits {
         wide == python_checked_zip64() && narrow == python_checked_zip32(),
         "Python ZIP extraction fixture",
     )
+    tar_refusal()
     let ordered = written_tar(false)
     check(
         ordered == written_tar(true) && ordered == python_checked_tar(),
