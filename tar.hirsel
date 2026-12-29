@@ -349,42 +349,28 @@ type Scan {
 
 fn scan_header(block: Bytes) -> Scan {
     let zero: Simd[u8, 32] = simd.splat(0)
-    let mut total: Simd[u64, 4] = simd.splat(0)
-    let mut any: Simd[u8, 32] = simd.splat(0)
-    let mut high: Simd[u8, 32] = simd.splat(0)
+    let a: Simd[u8, 32] = list.lanes(block, 0)
+    let b: Simd[u8, 32] = list.lanes(block, 32)
+    let c: Simd[u8, 32] = list.lanes(block, 64)
+    let d: Simd[u8, 32] = list.lanes(block, 96)
+    let lo = simd.bitmask(simd.eq(a, zero)) | (simd.bitmask(simd.eq(b, zero)) << 32)
+    let hi = simd.bitmask(simd.eq(c, zero)) | ((simd.bitmask(simd.eq(d, zero)) & 15) << 32)
+    let mut high = a | b | c | d
+    let mut left = simd.wrapping_add(simd.sad_u8(a, zero), simd.sad_u8(b, zero))
+    let mut right = simd.wrapping_add(simd.sad_u8(c, zero), simd.sad_u8(d, zero))
     let extra = bytebuf.as_bytes(EXTRA)
-    let first = list.slice(block, 0, 128)
-    let second = list.slice(block, 128, 256)
-    let third = list.slice(block, 256, 384)
-    let fourth = list.slice(block, 384, 512)
-    let second_mask = list.slice(extra, 128, 256)
-    let third_mask = list.slice(extra, 256, 384)
-    let fourth_mask = list.slice(extra, 384, 512)
-    // Shift four NUL masks through two words, then keep the 100 name bits.
-    let mut lo = 0u64
-    let mut hi = 0u64
-    let mut at = 0u64
-    while at < 128 {
-        let a: Simd[u8, 32] = list.lanes(first, at)
-        high = high | a
-        total = simd.wrapping_add(total, simd.sad_u8(a, zero))
-        lo = (lo >> 32) | (hi << 32)
-        hi = (hi >> 32) | (simd.bitmask(simd.eq(a, zero)) << 32)
-        let b: Simd[u8, 32] = list.lanes(second, at)
-        high = high | b
-        total = simd.wrapping_add(total, simd.sad_u8(b, zero))
-        any = any | (b & list.lanes(second_mask, at))
-        let c: Simd[u8, 32] = list.lanes(third, at)
-        high = high | c
-        total = simd.wrapping_add(total, simd.sad_u8(c, zero))
-        any = any | (c & list.lanes(third_mask, at))
-        let d: Simd[u8, 32] = list.lanes(fourth, at)
-        high = high | d
-        total = simd.wrapping_add(total, simd.sad_u8(d, zero))
-        any = any | (d & list.lanes(fourth_mask, at))
-        at += 32
+    let mut any: Simd[u8, 32] = simd.splat(0)
+    let mut at = 128u64
+    while at < 512 {
+        let x: Simd[u8, 32] = list.lanes(block, at)
+        let y: Simd[u8, 32] = list.lanes(block, at + 32)
+        high = high | (x | y)
+        left = simd.wrapping_add(left, simd.sad_u8(x, zero))
+        right = simd.wrapping_add(right, simd.sad_u8(y, zero))
+        any = any | (x & list.lanes(extra, at)) | (y & list.lanes(extra, at + 32))
+        at += 64
     }
-    hi &= 0xfffffffff
+    let total = simd.wrapping_add(left, right)
     let stored = pair_sum(byte_pairs(list.word_le(block, 148)))
     let mut sums: Inline[u64, 4] = [0; 4]
     inline.set_lanes(mut sums, 0, total)
