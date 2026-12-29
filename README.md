@@ -46,6 +46,9 @@ the local headers before decoding data. Fields that differ, an entry the
 directory omits and bytes after the end record are `Invalid`, and intersecting
 records are `Overlap`. A ZIP64 locator signature directly before the end record
 always selects the ZIP64 directory, even when it is the tail of an entry comment.
+Other data may stand before and between records, as in a self-extracting program. A
+local header there with a name, an assigned method and room for its data is an entry
+the directory omits.
 
 For selective reads, `zip.directory(take input, caps, depth)` binds the validated
 index to the supplied bytes. Start at depth zero and increment it for each

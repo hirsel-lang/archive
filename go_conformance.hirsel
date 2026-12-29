@@ -433,6 +433,26 @@ fn unlisted(data: Bytes, index: u64) -> Bytes {
     take out
 }
 
+/// A ZIP of no entries, with data before its end record.
+fn gap(pad: u64, rest: Bytes) -> Bytes {
+    let mut out = list.filled(pad, 0u8)
+    list.append(mut out, rest)
+    let start: u32 = int.narrow(list.len(out))
+    list.append(mut out, b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    list.put_word_le(mut out, start)
+    list.append(mut out, b"\x00\x00")
+    take out
+}
+
+fn both_readers(data: Bytes) -> (Result[(), limits.Error], Result[(), limits.Error]) waits {
+    let read = zip_result(data, limits.defaults(), 0)
+    let opened = match zip.directory(clone(data), limits.defaults(), 0) {
+        Ok(_) => Ok(()),
+        Error(e) => Error(e),
+    }
+    (take read, take opened)
+}
+
 /// The directory and the local records must list the same entries with the same fields.
 @test
 fn zip_directory_disagreement() -> Result[(), String] waits {
@@ -450,6 +470,28 @@ fn zip_directory_disagreement() -> Result[(), String] waits {
         data[start + field] ^= flip
         if zip_result(data, limits.defaults(), 0) != Error(Invalid) {
             return Error("directory field \(field) may not differ")
+        }
+    }
+    // A reader that scans for local records finds this one behind any other data.
+    let hidden: Bytes =
+        b"PK\x03\x04\x14\x00\x00\x08\x00\x00\x00\x00\x21\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00h"
+    // Programs hold the signature before a table, before code and with too little behind it.
+    let mut table: Bytes = b"PK\x03\x04"
+    list.fill(mut table, 60, 0)
+    let code: Bytes =
+        b"PK\x03\x04H\x8b\x1c$t\x16f\x0f\xef\xd21\xf6H\x8b}\x00\x00\x00\x00H\x89w\x10\x01\x00\x00\x00\x00"
+    let mut cut = clone(hidden)
+    cut[26] = 2
+    let others: List[Bytes] = [take table, take code, take cut]
+    let pads: List[u64] = [1, 2, 29, 30, 1000, 32738, 32739, 32767, 32768, 65508]
+    for pad in pads {
+        if both_readers(gap(pad, hidden)) != (Error(Invalid), Error(Invalid)) {
+            return Error("a record behind \(pad) bytes is missing from the directory")
+        }
+        for data in others {
+            if both_readers(gap(pad, data)) != (Ok(()), Ok(())) {
+                return Error("a signature behind \(pad) bytes that starts no record is data")
+            }
         }
     }
     Ok(())

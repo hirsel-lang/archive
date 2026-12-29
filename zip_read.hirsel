@@ -412,21 +412,56 @@ fn location(
     Ok(Location(body: body, end: record_end, conflict: conflict))
 }
 
-// Data between records is allowed, but a record the directory omits is not.
+// Data between records is allowed, but a record the directory omits is not. One is a
+// signature where the next record could start, or a whole record anywhere in the gap.
+// Programs hold the signature too, and a ZIP can follow a program.
 fn no_unlisted_record(
     at: u64,
     next: u64,
     mut budget: limits.Budget,
     source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
 ) -> Result[(), limits.Error] waits {
-    if next - at < 4 {
-        return Ok(())
-    }
-    let signature: u32 = list.word_le(limits.fetch(mut budget, next, at, 4, source)?, 0)
-    if signature == LOCAL {
-        return Error(Invalid)
+    let mut from = at
+    while next - from >= 4 {
+        let n = order.min(CHUNK, next - from)
+        let data = limits.fetch(mut budget, next, from, n, source)?
+        if from == at && list.word_le::[u32](data, 0) == LOCAL {
+            return Error(Invalid)
+        }
+        let mut i = 0u64
+        while let Some(p) = std.list.find_byte(data, i, n, b'P') {
+            if n - p < 30 {
+                break
+            }
+            if list.word_le::[u32](data, p) == LOCAL && whole_local(data, p, next - from - p) {
+                return Error(Invalid)
+            }
+            i = p + 1
+        }
+        if n == next - from {
+            break
+        }
+        from += n - 29
     }
     Ok(())
+}
+
+// APPNOTE 4.4.5 assigns the methods to 20 and those from 93 to 99.
+fn whole_local(data: Bytes, at: u64, room: u64) -> bool noalloc {
+    let flags: u16 = list.word_le(data, at + 6)
+    let method: u16 = list.word_le(data, at + 8)
+    let packed: u32 = list.word_le(data, at + 18)
+    let name: u16 = list.word_le(data, at + 26)
+    let extra: u16 = list.word_le(data, at + 28)
+    let body: u64 = 30 + int.widen(name) + int.widen(extra)
+    // The size can follow the data, or stand in a ZIP64 field.
+    let known: u64 = if (flags & 8) != 0 || packed == 0xffffffff {
+        0
+    } else {
+        int.widen(packed)
+    }
+    let assigned = method <= 20 || (method >= 93 && method <= 99)
+    assigned && name != 0 && body <= room && known <= room - body
 }
 
 fn validate_directory(
