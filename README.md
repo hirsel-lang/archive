@@ -165,6 +165,8 @@ available separately.
 
 Input and total output limits cover all streams. Entry count, entry bytes
 and ratio apply to blocks. Steps count streams, blocks and chunk controls.
+Each block must declare a dictionary no larger than `xz_dictionary_bytes`
+(32 MiB by default), or decoding returns `WindowLimit` before reading chunks.
 Decoded output supplies dictionary history within the declared window.
 The decoder returns bytes only after all checks pass.
 

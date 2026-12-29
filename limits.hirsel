@@ -28,6 +28,7 @@ pub type Limits {
     depth: u64,
     steps: u64,
     zstd_window_bytes: u64,
+    xz_dictionary_bytes: u64,
 }
 
 pub type Kind: key = Regular | Folder | SymbolicLink
@@ -42,6 +43,7 @@ pub fn defaults() -> Limits {
         depth: 32,
         steps: 262144,
         zstd_window_bytes: 33554432,
+        xz_dictionary_bytes: 33554432,
     )
 }
 

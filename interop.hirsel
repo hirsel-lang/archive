@@ -21,6 +21,25 @@ fn reject_xz(data: Bytes, label: String) {
 }
 
 @test
+fn xz_dictionary_limit_per_block() -> Result[(), ()] {
+    let wire = real_xz()
+    let mut caps = limits.defaults()
+    let mut expected: Bytes = list.new()
+    for _ in 0u64 .. 300 {
+        list.append(mut expected, b"archive test\n")
+    }
+    for cap in [0u64, 8388607u64, 8388608u64, 8388609u64] {
+        caps.xz_dictionary_bytes = cap
+        if cap < 8388608 {
+            check(xz.decode(wire, caps) == Error(WindowLimit), "dictionary exceeds limit")
+        } else {
+            check(xz.decode(wire, caps) == Ok(clone(expected)), "per-block dictionary")
+        }
+    }
+    Ok(())
+}
+
+@test
 fn xz_checks_and_bounds() -> Result[(), ()] {
     check(xz.crc64(b"123456789") == 0x995dc9bbdf1939fa, "CRC-64/XZ")
     check(xz.encode_vli(128) == Ok(b"\x80\x01"), "VLI groups")

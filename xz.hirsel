@@ -233,6 +233,9 @@ fn block(
     at += width
     verify32(data, start, at - 4)?
     let header = block_header(list.slice(data, start, at - 4))?
+    if header.dictionary > caps.xz_dictionary_bytes {
+        return Error(WindowLimit)
+    }
     let mut available = list.len(data) - at
     if let Some(len) = header.packed {
         if len > available {
