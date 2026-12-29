@@ -70,6 +70,13 @@ fn go_tar_adversarial() -> Result[(), ()] waits {
             check(tar_result(data, caps) == Error(Invalid), "TAR text after a NUL")
         }
     }
+    // star marks its own layout by "tar" and a NUL at byte 508, even without its times.
+    let mut star = raw_header(b"f", 48, 0)
+    list.copy_from_slice(mut star, 508, b"tar\x00")
+    let sum = list.sum_bytes(star) - list.sum_bytes(list.slice(star, 148, 156)) + 8 * 32
+    put_octal(mut star, 148, sum)
+    list.append(mut star, repeat(b"\x00", 1024))
+    check(tar_result(star, caps) == Error(Invalid), "star header")
     Ok(())
 }
 

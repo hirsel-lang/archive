@@ -307,6 +307,8 @@ fn octal(block: Bytes, start: u64, width: u64, mut bad: u64) -> u64 {
 // The magic ustar, a NUL and version 00.
 const USTAR: u64 = 0x3030007261747375
 
+const STAR: u32 = 0x00726174
+
 // All ones at the link name, the owner names and the name prefix, which a plain file or folder
 // leaves zero.
 fn extra_text() -> FrozenBytes {
@@ -735,6 +737,9 @@ fn feed_header(
     }
     if list.word_le::[u64](block, 257) != USTAR {
         return Error(Unsupported)
+    }
+    if list.word_le::[u32](block, 508) == STAR {
+        return Error(Invalid)
     }
     let marker = block[156]
     if marker == 120 || marker == 103 {
