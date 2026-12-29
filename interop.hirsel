@@ -368,6 +368,42 @@ fn ar_field_boundaries() -> Result[(), ()] {
     }
     members[0].uid += 1
     check(ar.write(members, Gnu, limits.defaults()) == Error(Invalid), "overwide ar uid")
+    members[0].uid = 999999
+    members[0].mode = 16777216
+    check(ar.write(members, Bsd, limits.defaults()) == Error(Invalid), "overwide ar mode")
+    members[0].mode = 0
+    let zero_mode = result.unwrap(ar.write(members, Bsd, limits.defaults()))
+    let zero_decoded = result.unwrap(ar.read(zero_mode, limits.defaults()))
+    check(zero_decoded[0].mode == 0, "zero ar mode round-trip")
+    Ok(())
+}
+
+@test
+fn ar_gnu_table_offset_boundaries() -> Result[(), ()] {
+    let caps = limits.defaults()
+    // Table is "long_alpha_name.o/\nlong_beta_name.o/\n\n" (38 bytes, even; byte 37 is pad '\n').
+    let table = b"long_alpha_name.o/\nlong_beta_name.o/\n\n"
+    let mut base: Bytes = b"!<arch>\n//                                              38        `\n"
+    list.append(mut base, table)
+    let good_hdr = b"/19             0           0     0     100644  2         `\nhi"
+    let mut good = clone(base)
+    list.append(mut good, good_hdr)
+    let spans = result.unwrap(ar.directory(good, caps, 4096))
+    check(list.len(spans) == 2 && spans[1].name == b"long_beta_name.o", "valid second table entry")
+    for bad_tag in [
+        b"/1              ",
+        b"/17             ",
+        b"/18             ",
+        b"/37             ",
+        b"/38             ",
+    ] {
+        let mut bad = clone(base)
+        list.append(mut bad, bad_tag)
+        list.append(mut bad, b"0           0     0     100644  2         `\nhi")
+        if let Error(Invalid) = ar.directory(bad, caps, 4096) {} else {
+            fail("non-boundary GNU table offset")
+        }
+    }
     Ok(())
 }
 

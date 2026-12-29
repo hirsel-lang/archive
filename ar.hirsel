@@ -51,18 +51,46 @@ fn trim(data: Bytes, pad: u8) -> u64 {
     end
 }
 
-fn number(data: Bytes, base: u64, blank: bool) -> Result[u64, limits.Error] {
+fn decimal_field(data: Bytes, blank: bool) -> Result[u64, limits.Error] {
     let end = trim(data, 32)
-    if end == 0 && !blank {
+    if end == 0 {
+        if blank {
+            return Ok(0)
+        }
+        return Error(Invalid)
+    }
+    if end > 19 {
         return Error(Invalid)
     }
     let mut value = 0u64
     for i in 0u64 .. end {
-        let c: u64 = int.widen(data[i])
-        if c < 48 || c >= 48 + base {
+        let d = int.wrapping_sub(data[i], 48)
+        if d > 9 {
             return Error(Invalid)
         }
-        value = value * base + (c - 48)
+        value = int.wrapping_add(int.wrapping_mul(value, 10), int.widen(d))
+    }
+    Ok(value)
+}
+
+fn octal_field(data: Bytes, blank: bool) -> Result[u64, limits.Error] {
+    let end = trim(data, 32)
+    if end == 0 {
+        if blank {
+            return Ok(0)
+        }
+        return Error(Invalid)
+    }
+    if end > 21 {
+        return Error(Invalid)
+    }
+    let mut value = 0u64
+    for i in 0u64 .. end {
+        let d = int.wrapping_sub(data[i], 48)
+        if d > 7 {
+            return Error(Invalid)
+        }
+        value = (value << 3) | int.widen(d)
     }
     Ok(value)
 }
@@ -79,14 +107,13 @@ fn valid_name(name: Bytes, depth: u64) -> Result[(), limits.Error] {
     Ok(())
 }
 
-fn names(table: Bytes, mut budget: limits.Budget) -> Result[Map[u64, Bytes], limits.Error] {
-    let mut offsets: Map[u64, Bytes] = map.new()
+fn validate_names(table: Bytes, mut budget: limits.Budget) -> Result[u64, limits.Error] {
     let mut start = 0u64
     let n = list.len(table)
     while start < n {
         limits.step(mut budget)?
         if start + 1 == n && table[start] == 10 && n % 2 == 0 {
-            break
+            return Ok(start)
         }
         let Some(end) = list.find_byte(table, start, n, 10) else {
             return Error(Invalid)
@@ -94,16 +121,15 @@ fn names(table: Bytes, mut budget: limits.Budget) -> Result[Map[u64, Bytes], lim
         if end <= start + 1 || table[end - 1] != 47 {
             return Error(Invalid)
         }
-        map.insert(mut offsets, start, clone(list.slice(table, start, end - 1)))
         start = end + 1
     }
-    Ok(take offsets)
+    Ok(n)
 }
 
 fn member_name(
     tag: Bytes,
     body: Bytes,
-    table: Map[u64, Bytes],
+    table: Bytes,
     left: u64,
 ) -> Result[(Bytes, u64), limits.Error] {
     let n = list.len(tag)
@@ -111,7 +137,7 @@ fn member_name(
         return Error(Invalid)
     }
     if n > 3 && list.slice(tag, 0, 3) == b"#1/" {
-        let len = number(list.slice(tag, 3, n), 10, false)?
+        let len = decimal_field(list.slice(tag, 3, n), false)?
         if len == 0 || len > list.len(body) {
             return Error(Invalid)
         }
@@ -122,14 +148,18 @@ fn member_name(
         return Ok((clone(list.slice(body, 0, end)), len))
     }
     if tag[0] == 47 {
-        let offset = number(list.slice(tag, 1, n), 10, false)?
-        let Some(name) = map.get(table, offset) else {
+        let offset = decimal_field(list.slice(tag, 1, n), false)?
+        let tlen = list.len(table)
+        if offset >= tlen || (offset > 0 && table[offset - 1] != 10) {
             return Error(Invalid)
         }
-        if list.len(name) > left {
+        let Some(end) = list.find_byte(table, offset, tlen, 10) else {
+            return Error(Invalid)
+        }
+        if end - 1 - offset > left {
             return Error(InputLimit)
         }
-        return Ok((clone(name), 0))
+        return Ok((clone(list.slice(table, offset, end - 1)), 0))
     }
     let end = if tag[n - 1] == 47 {
         n - 1
@@ -156,7 +186,8 @@ pub fn directory(
     }
     let thin = list.slice(data, 0, 8) == b"!<thin>\n"
     let mut records: List[Span] = list.new()
-    let mut table: Map[u64, Bytes] = map.new()
+    let mut table_start = 0u64
+    let mut table_end = 0u64
     let mut seen_table = false
     let mut names_left = order.min(name_bytes, caps.input_bytes)
     let mut at = 8u64
@@ -171,12 +202,12 @@ pub fn directory(
         }
         let tag = list.slice(header, 0, trim(list.slice(header, 0, 16), 32))
         let special = tag == b"//" || tag == b"/" || tag == b"/SYM64/"
-        let mtime = number(list.slice(header, 16, 28), 10, special)?
+        let mtime = decimal_field(list.slice(header, 16, 28), special)?
         let gnu = special || (list.len(tag) != 0 && (tag[0] == 47 || tag[list.len(tag) - 1] == 47))
-        let uid = number(list.slice(header, 28, 34), 10, gnu)?
-        let gid = number(list.slice(header, 34, 40), 10, gnu)?
-        let mode = number(list.slice(header, 40, 48), 8, special)?
-        let size = number(list.slice(header, 48, 58), 10, false)?
+        let uid = decimal_field(list.slice(header, 28, 34), gnu)?
+        let gid = decimal_field(list.slice(header, 34, 40), gnu)?
+        let mode = octal_field(list.slice(header, 40, 48), special)?
+        let size = decimal_field(list.slice(header, 48, 58), false)?
         at += 60
         let external = thin && !special
         let stored = if external {
@@ -207,12 +238,14 @@ pub fn directory(
                 return Error(InputLimit)
             }
             seen_table = true
-            table = names(body, mut budget)?
+            let valid_len = validate_names(body, mut budget)?
+            table_start = start
+            table_end = start + valid_len
         }
         let (take name, skip) = if special {
             (clone(tag), 0u64)
         } else {
-            member_name(tag, body, table, names_left)?
+            member_name(tag, body, list.slice(data, table_start, table_end), names_left)?
         }
         if list.len(name) > names_left {
             return Error(InputLimit)
@@ -292,18 +325,29 @@ pkg fn full_directory(data: Bytes, caps: limits.Limits) -> Result[List[Span], li
 /// Materialize ordinary members only. A thin archive has no inline file bodies.
 pub fn read(data: Bytes, caps: limits.Limits) -> Result[List[Member], limits.Error] {
     let records = full_directory(data, caps)?
-    let mut members: List[Member] = list.new()
-    for record in records {
+    let mut members: List[Member] = list.with_capacity(list.len(records))
+    for take record in records {
         if record.kind == File {
+            let body = clone(member_data(data, record)?)
+            let Span(
+                name: take name,
+                kind: _,
+                data_offset: _,
+                data_size: _,
+                mode: mode,
+                uid: uid,
+                gid: gid,
+                mtime: mtime,
+            ) = take record
             list.push(
                 mut members,
                 Member(
-                    name: clone(record.name),
-                    body: clone(member_data(data, record)?),
-                    mode: record.mode,
-                    uid: record.uid,
-                    gid: record.gid,
-                    mtime: record.mtime,
+                    name: take name,
+                    body: take body,
+                    mode: mode,
+                    uid: uid,
+                    gid: gid,
+                    mtime: mtime,
                 ),
             )
         }
@@ -311,23 +355,62 @@ pub fn read(data: Bytes, caps: limits.Limits) -> Result[List[Member], limits.Err
     Ok(take members)
 }
 
-fn number_field(mut out: Bytes, value: u64, base: u32, width: u64) -> Result[(), limits.Error] {
-    let mut buf: Inline[u8, 64] = [0; 64]
-    let start = int.radix_digits(value, base, mut buf)
-    let n = 64 - start
-    if n > width {
-        return Error(Invalid)
+fn write_decimal(mut hdr: Inline[u8, 60], at: u64, value: u64) noalloc {
+    if value < 10 {
+        hdr[at] = 48 + int.narrow(value)
+        return
     }
-    list.append(mut out, bytebuf.view_inline(buf, start, 64))
-    list.fill(mut out, width - n, 32)
-    Ok(())
+    if value < 100 {
+        let q = value / 10
+        hdr[at] = 48 + int.narrow(q)
+        hdr[at + 1] = 48 + int.narrow(value - q * 10)
+        return
+    }
+    let mut digits: Inline[u8, 16] = [0; 16]
+    let mut v = value
+    let mut pos = 16u64
+    while v != 0 {
+        let q = v / 10
+        let r = v - q * 10
+        pos -= 1
+        digits[pos] = 48 + int.narrow(r)
+        v = q
+    }
+    let n = 16 - pos
+    for j in 0u64 .. n {
+        hdr[at + j] = digits[pos + j]
+    }
 }
 
-fn check_room(out: Bytes, size: u64, cap: u64) -> Result[(), limits.Error] {
-    if 60 + size + size % 2 > cap - list.len(out) {
+fn write_octal(mut hdr: Inline[u8, 60], at: u64, value: u64) noalloc {
+    if value == 0 {
+        hdr[at] = 48
+        return
+    }
+    let bits = 64 - int.leading_zeros(value)
+    let digits: u64 = int.widen((bits + 2) / 3)
+    let mut v = value
+    let mut pos = at + digits
+    while pos > at {
+        pos -= 1
+        hdr[pos] = 48 + int.narrow(v & 7)
+        v >>= 3
+    }
+}
+
+fn plan_room(pos: u64, name_size: u64, body_len: u64, cap: u64) -> Result[u64, limits.Error] {
+    if 60 > cap - pos {
         return Error(InputLimit)
     }
-    Ok(())
+    let rem = cap - pos - 60
+    if name_size > rem || body_len > rem - name_size {
+        return Error(InputLimit)
+    }
+    let size = body_len + name_size
+    if size % 2 > rem - size {
+        return Error(InputLimit)
+    }
+    Ok(pos + 60 + size + size % 2)
 }
 
 fn extended(name: Bytes) -> bool {
@@ -362,14 +445,58 @@ pub fn write(
             table_size += list.len(m.name) + 2
         }
     }
-    let mut out: Bytes = b"!<arch>\n"
+    let mut total_out = 8u64
+    let padded_table = table_size + table_size % 2
     if table_size != 0 {
         limits.entry(mut budget, 0)?
-        check_room(out, table_size, caps.input_bytes)?
-        list.append(mut out, b"//")
-        list.fill(mut out, 46, 32)
-        number_field(mut out, table_size + table_size % 2, 10, 10)?
-        list.append(mut out, b"`\n")
+        total_out = plan_room(total_out, 0, table_size, caps.input_bytes)?
+        if padded_table > 9999999999 {
+            return Error(Invalid)
+        }
+    }
+    let mut check_offset = 0u64
+    let mut check_next = 0u64
+    for i in 0u64 .. list.len(members) {
+        let m = view members[i]
+        let n = list.len(m.name)
+        if format == Common && (n > 16 || list.find_byte(m.name, 0, n, 47) != None()) {
+            return Error(Invalid)
+        }
+        let name_size = if format == Bsd {
+            n + (8 - (total_out % 8 + 4 + n % 8) % 8) % 8
+        } else {
+            0
+        }
+        total_out = plan_room(total_out, name_size, list.len(m.body), caps.input_bytes)?
+        let size = list.len(m.body) + name_size
+        if format == Bsd && name_size > 9999999999999 {
+            return Error(Invalid)
+        }
+        if format == Gnu && check_next < list.len(long_names) && long_names[check_next] == i {
+            if check_offset > 999999999999999 {
+                return Error(Invalid)
+            }
+            check_offset += n + 2
+            check_next += 1
+        }
+        if m.mtime > 999999999999
+            || m.uid > 999999
+            || m.gid > 999999
+            || m.mode > 16777215
+            || size > 9999999999 {
+            return Error(Invalid)
+        }
+    }
+    let mut out: Bytes = list.with_capacity(total_out)
+    list.append(mut out, b"!<arch>\n")
+    if table_size != 0 {
+        let mut hdr: Inline[u8, 60] = [32; 60]
+        hdr[0] = 47
+        hdr[1] = 47
+        write_decimal(mut hdr, 48, padded_table)
+        hdr[58] = 96
+        hdr[59] = 10
+        list.append(mut out, bytebuf.view_inline(hdr, 0, 60))
         for i in long_names {
             list.append(mut out, members[i].name)
             list.append(mut out, b"/\n")
@@ -378,46 +505,52 @@ pub fn write(
             list.push(mut out, 10)
         }
     }
+    let zero8: Inline[u8, 8] = [0; 8]
     let mut offset = 0u64
     let mut next = 0u64
     for i in 0u64 .. list.len(members) {
         let m = view members[i]
         let n = list.len(m.name)
         let name_size = if format == Bsd {
-            n + (8 - (list.len(out) + 60 + n) % 8) % 8
+            n + (8 - (list.len(out) % 8 + 4 + n % 8) % 8) % 8
         } else {
             0
         }
         let size = list.len(m.body) + name_size
-        if format == Common && (n > 16 || list.find_byte(m.name, 0, n, 47) != None()) {
-            return Error(Invalid)
-        }
-        check_room(out, size, caps.input_bytes)?
+        let mut hdr: Inline[u8, 60] = [32; 60]
         if format == Bsd {
-            list.append(mut out, b"#1/")
-            number_field(mut out, name_size, 10, 13)?
+            hdr[0] = 35
+            hdr[1] = 49
+            hdr[2] = 47
+            write_decimal(mut hdr, 3, name_size)
         } else if format == Common {
-            list.append(mut out, m.name)
-            list.fill(mut out, 16 - n, 32)
+            for j in 0u64 .. n {
+                hdr[j] = m.name[j]
+            }
         } else if next < list.len(long_names) && long_names[next] == i {
-            list.push(mut out, 47)
-            number_field(mut out, offset, 10, 15)?
+            hdr[0] = 47
+            write_decimal(mut hdr, 1, offset)
             offset += n + 2
             next += 1
         } else {
-            list.append(mut out, m.name)
-            list.push(mut out, 47)
-            list.fill(mut out, 15 - n, 32)
+            for j in 0u64 .. n {
+                hdr[j] = m.name[j]
+            }
+            hdr[n] = 47
         }
-        number_field(mut out, m.mtime, 10, 12)?
-        number_field(mut out, m.uid, 10, 6)?
-        number_field(mut out, m.gid, 10, 6)?
-        number_field(mut out, m.mode, 8, 8)?
-        number_field(mut out, size, 10, 10)?
-        list.append(mut out, b"`\n")
+        write_decimal(mut hdr, 16, m.mtime)
+        write_decimal(mut hdr, 28, m.uid)
+        write_decimal(mut hdr, 34, m.gid)
+        write_octal(mut hdr, 40, m.mode)
+        write_decimal(mut hdr, 48, size)
+        hdr[58] = 96
+        hdr[59] = 10
+        list.append(mut out, bytebuf.view_inline(hdr, 0, 60))
         if format == Bsd {
             list.append(mut out, m.name)
-            list.fill(mut out, name_size - n, 0)
+            if name_size > n {
+                list.append(mut out, bytebuf.view_inline(zero8, 0, name_size - n))
+            }
         }
         list.append(mut out, m.body)
         if size % 2 != 0 {
