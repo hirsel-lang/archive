@@ -1,4 +1,13 @@
 @test
+fn xz_lzma2_probability_transitions() -> Result[(), ()] {
+    for p in 0u64 .. 2049 {
+        check(int.widen(xz.adapt(p, true)) == p - p / 32, "bit one")
+        check(int.widen(xz.adapt(p, false)) == p + (2048 - p) / 32, "bit zero")
+    }
+    Ok(())
+}
+
+@test
 fn lzma2_match_overlap_class() -> Result[(), ()] {
     for dist in 1u64 .. 33 {
         for len in 1u64 .. 274 {

@@ -96,6 +96,17 @@ pkg fn copy_match(mut out: Bytes, dist: u64, len: u64) {
     copy_match_at(mut out, at, dist, len)
 }
 
+// floor((31 - p) / 32) = -floor(p / 32). Wrapping before the shift
+// adds a multiple of 2^59, which vanishes on truncation to u16.
+pkg fn adapt(p: u64, one: bool) -> u16 noalloc {
+    let target = if one {
+        31u64
+    } else {
+        2048u64
+    }
+    int.truncate(int.wrapping_add(p, int.wrapping_sub(target, p) >> 5))
+}
+
 fn compressed(
     mut d: Decoder,
     mut probs: List[u16],
@@ -187,15 +198,7 @@ fn compressed(
                     } else {
                         old_code
                     }
-                    let p0 = int.wrapping_add(p, int.wrapping_sub(2048, p) >> 5)
-                    let p1 = int.wrapping_sub(p, p >> 5)
-                    probs[idx] = int.truncate(
-                        if old_code >= split {
-                            p1
-                        } else {
-                            p0
-                        },
-                    )
+                    probs[idx] = adapt(p, old_code >= split)
                     let b = if old_code >= split {
                         1u64
                     } else {
@@ -239,15 +242,7 @@ fn compressed(
                 } else {
                     n0
                 }
-                let p0 = int.wrapping_add(p, int.wrapping_sub(2048, p) >> 5)
-                let p1 = int.wrapping_sub(p, p >> 5)
-                probs[idx] = int.truncate(
-                    if old_code >= split {
-                        p1
-                    } else {
-                        p0
-                    },
-                )
+                probs[idx] = adapt(p, old_code >= split)
             }
             state = if state < 4 {
                 0
@@ -479,15 +474,7 @@ fn compressed(
                     } else {
                         n0
                     }
-                    let p0 = int.wrapping_add(p, int.wrapping_sub(2048, p) >> 5)
-                    let p1 = int.wrapping_sub(p, p >> 5)
-                    probs[idx] = int.truncate(
-                        if old_code >= split {
-                            p1
-                        } else {
-                            p0
-                        },
-                    )
+                    probs[idx] = adapt(p, old_code >= split)
                 }
                 let len = int.wrapping_add(int.wrapping_sub(lnode, tree_limit), len_add)
                 if is_normal {
@@ -528,15 +515,7 @@ fn compressed(
                         } else {
                             n0
                         }
-                        let p0 = int.wrapping_add(p, int.wrapping_sub(2048, p) >> 5)
-                        let p1 = int.wrapping_sub(p, p >> 5)
-                        probs[idx] = int.truncate(
-                            if old_code >= split {
-                                p1
-                            } else {
-                                p0
-                            },
-                        )
+                        probs[idx] = adapt(p, old_code >= split)
                     }
                     let slot = int.wrapping_sub(snode, 64)
                     let dist = if slot < 4 {
@@ -591,15 +570,7 @@ fn compressed(
                                 } else {
                                     extra
                                 }
-                                let p0 = int.wrapping_add(p, int.wrapping_sub(2048, p) >> 5)
-                                let p1 = int.wrapping_sub(p, p >> 5)
-                                probs[idx] = int.truncate(
-                                    if old_code >= split {
-                                        p1
-                                    } else {
-                                        p0
-                                    },
-                                )
+                                probs[idx] = adapt(p, old_code >= split)
                                 i = int.wrapping_add(i, 1)
                             }
                             int.wrapping_add(int.wrapping_add(value, extra), 1)
@@ -675,15 +646,7 @@ fn compressed(
                                 } else {
                                     aextra
                                 }
-                                let p0 = int.wrapping_add(p, int.wrapping_sub(2048, p) >> 5)
-                                let p1 = int.wrapping_sub(p, p >> 5)
-                                probs[idx] = int.truncate(
-                                    if old_code >= split {
-                                        p1
-                                    } else {
-                                        p0
-                                    },
-                                )
+                                probs[idx] = adapt(p, old_code >= split)
                                 i = int.wrapping_add(i, 1)
                             }
                             int.wrapping_add(int.wrapping_add(value << 4, aextra), 1)
