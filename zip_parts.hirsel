@@ -14,32 +14,63 @@ fn index_parts(
     records: List[Record],
     caps: limits.Limits,
 ) -> Result[Map[Bytes, u64], limits.Error] {
-    let mut paths = safe_extract
-        .new(safe_extract.ExtractLimits(
-        entries: caps.entries,
-        total_bytes: caps.total_bytes,
-        ratio: caps.ratio,
-        depth: caps.depth,
-    ))
+    // Reading the directory already checked every path, size and total.
+    // Folders have no closing slash here. The flag marks one with its own entry.
+    let mut folders: Map[Bytes, bool] = map.new()
     let mut names: Map[Bytes, u64] = map.new()
+    map.reserve(mut names, list.len(records))
     for i in 0u64 .. list.len(records) {
         let rec = records[i]
-        let kind: safe_extract.EntryKind = match rec.kind {
-            Regular => File,
-            Folder => Directory,
-            SymbolicLink => return Error(UnsafeLink),
+        if rec.kind == SymbolicLink {
+            return Error(UnsafeLink)
         }
-        let _ = safe_extract.entry(
-            mut paths,
+        let n = list.len(rec.name)
+        let slash = slash_end(rec.name)
+        let path = list.slice(
             rec.name,
-            kind,
-            b"",
-            rec.numbers.size,
-            rec.numbers.packed,
-        )?
+            0,
+            if slash {
+                n - 1
+            } else {
+                n
+            },
+        )
+        if std.map.contains(names, rec.name) || (slash && std.map.contains(names, path)) {
+            return Error(Overlap)
+        }
+        if let Some(listed) = map.get(folders, path) {
+            if listed || rec.kind != Folder {
+                return Error(Overlap)
+            }
+        }
+        add_parents(mut folders, names, path)?
+        if rec.kind == Folder {
+            map.insert(mut folders, clone(path), true)
+        }
         map.insert(mut names, clone(rec.name), i)
     }
     Ok(take names)
+}
+
+// The parents of a known folder are known too, so the walk stops there.
+fn add_parents(
+    mut folders: Map[Bytes, bool],
+    names: Map[Bytes, u64],
+    path: Bytes,
+) -> Result[(), limits.Error] {
+    let mut end = list.len(path)
+    while let Some(slash) = list.rfind_byte(path, 0, end, b'/') {
+        let parent = list.slice(path, 0, slash)
+        if std.map.contains(folders, parent) {
+            return Ok(())
+        }
+        if std.map.contains(names, parent) {
+            return Error(UnsafePath)
+        }
+        map.insert(mut folders, clone(parent), false)
+        end = slash
+    }
+    Ok(())
 }
 
 /// Validate all declarations, local spans and names without inflating bodies.
@@ -89,6 +120,49 @@ pub fn lookup(dir: Directory, name: Bytes) -> Option[Member] {
     Some(member(dir.records[i]))
 }
 
+// Find one readable member and spend its declared size.
+fn reserve_part(mut dir: Directory, name: Bytes) -> Result[u64, limits.Error] {
+    limits.step(mut dir.budget)?
+    let Some(found) = map.get(dir.names, name) else {
+        return Error(Missing)
+    }
+    let i = found
+    if dir.locations[i].conflict {
+        return Error(NameConflict(clone(name)))
+    }
+    let size = dir.records[i].numbers.size
+    if dir.records[i].kind != Regular {
+        return Error(Invalid)
+    }
+    if size > dir.remaining {
+        return Error(TotalLimit)
+    }
+    dir.remaining -= size
+    Ok(i)
+}
+
+fn copy_part(
+    rec: Record,
+    body: u64,
+    caps: limits.Limits,
+    input: Bytes,
+    mut budget: limits.Budget,
+    mut out: Bytes,
+    drain: scoped fn(mut Bytes) -> Result[(), limits.Error] waits,
+) -> Result[(), limits.Error] waits {
+    transfer(
+        rec,
+        body,
+        caps,
+        mut budget,
+        scoped fn(at: u64, n: u64) -> Result[Bytes, limits.Error] {
+            Ok(clone(list.slice(input, at, at + n)))
+        },
+        mut out,
+        drain,
+    )
+}
+
 /// NameConflict is returned before the sink receives any bytes.
 /// Do not publish facts from this member until stream_part returns Ok.
 /// Late size or CRC errors invalidate every chunk. Keep a caller error
@@ -99,54 +173,36 @@ pub fn stream_part(
     name: Bytes,
     sink: scoped fn(Bytes) -> Result[(), limits.Error] waits,
 ) -> Result[(), limits.Error] waits {
-    limits.step(mut dir.budget)?
-    let Some(i) = map.get(dir.names, name) else {
-        return Error(Missing)
-    }
-    if dir.locations[i].conflict {
-        return Error(NameConflict(clone(name)))
-    }
-    let rec = dir.records[i]
-    if rec.kind != Regular {
-        return Error(Invalid)
-    }
-    if rec.numbers.size > dir.remaining {
-        return Error(TotalLimit)
-    }
-    dir.remaining -= rec.numbers.size
-    transfer_part(rec, dir.locations[i].body, dir.caps, dir.input, mut dir.budget, sink)
-}
-
-fn transfer_part(
-    rec: Record,
-    body: u64,
-    caps: limits.Limits,
-    input: Bytes,
-    mut budget: limits.Budget,
-    sink: scoped fn(Bytes) -> Result[(), limits.Error] waits,
-) -> Result[(), limits.Error] waits {
-    transfer(
-        rec,
-        body,
-        caps,
-        mut budget,
-        scoped fn(at: u64, n: u64) -> Result[Bytes, limits.Error] {
-            Ok(clone(list.slice(input, at, at + n)))
-        },
-        scoped fn(take chunk: Bytes) -> Result[(), limits.Error] waits {
-            sink(chunk)
+    let i = reserve_part(mut dir, name)?
+    let mut chunk: Bytes = list.new()
+    copy_part(
+        dir.records[i],
+        dir.locations[i].body,
+        dir.caps,
+        dir.input,
+        mut dir.budget,
+        mut chunk,
+        scoped fn(mut data: Bytes) -> Result[(), limits.Error] waits {
+            sink(data)?
+            list.clear(mut data)
+            Ok(())
         },
     )
 }
 
 /// Return a complete member only after its size and checksum agree.
 pub fn part(mut dir: Directory, name: Bytes) -> Result[Bytes, limits.Error] waits {
-    let mut body: Bytes = list.new()
-    stream_part(
-        mut dir,
-        name,
-        scoped fn(chunk: Bytes) -> Result[(), limits.Error] {
-            list.append(mut body, chunk)
+    let i = reserve_part(mut dir, name)?
+    // The spare byte lets a decoder reach the end of its stream without more room.
+    let mut body: Bytes = list.with_capacity(dir.records[i].numbers.size + 1)
+    copy_part(
+        dir.records[i],
+        dir.locations[i].body,
+        dir.caps,
+        dir.input,
+        mut dir.budget,
+        mut body,
+        scoped fn(mut _data: Bytes) -> Result[(), limits.Error] {
             Ok(())
         },
     )?

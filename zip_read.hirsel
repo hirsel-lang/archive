@@ -499,12 +499,15 @@ type Decoded {
     crc: u32,
 }
 
+// Members are appended to out. The owner of out chooses in drain whether to
+// keep them there, pass them on and clear it, or take the buffer.
 fn copy_stored(
     start: u64,
     end: u64,
     mut budget: limits.Budget,
     source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
-    sink: scoped fn(take Bytes) -> Result[(), limits.Error] waits,
+    mut out: Bytes,
+    drain: scoped fn(mut Bytes) -> Result[(), limits.Error] waits,
 ) -> Result[Decoded, limits.Error] waits {
     let mut crc = 0u32
     let mut at = start
@@ -512,7 +515,12 @@ fn copy_stored(
         let n = order.min(CHUNK, end - at)
         let data = limits.fetch(mut budget, end, at, n, source)?
         crc = std.crc32.update(crc, data, 0, n)
-        sink(take data)?
+        if list.capacity(out) == 0 {
+            out = take data
+        } else {
+            list.append(mut out, data)
+        }
+        drain(mut out)?
         at += n
     }
     Ok(Decoded(packed: end - start, size: end - start, crc: crc))
@@ -527,7 +535,8 @@ fn decompress(
     over_limit: limits.Error,
     mut budget: limits.Budget,
     source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
-    sink: scoped fn(take Bytes) -> Result[(), limits.Error] waits,
+    mut out: Bytes,
+    drain: scoped fn(mut Bytes) -> Result[(), limits.Error] waits,
 ) -> Result[Decoded, limits.Error] waits {
     let mut flate = if method == Deflate {
         Some(std.flate.decoder(Raw))
@@ -552,11 +561,14 @@ fn decompress(
             lo = 0
         }
         limits.step(mut budget)?
-        let mut piece: Bytes = list.with_capacity(CHUNK)
+        if list.len(out) == list.capacity(out) {
+            list.reserve(mut out, CHUNK)
+        }
+        let known = list.len(out)
         let step = if let Some(mut d) = flate {
             match std.flate.decode_step_bounded(
                 mut d,
-                mut piece,
+                mut out,
                 input,
                 lo,
                 list.len(input),
@@ -573,7 +585,7 @@ fn decompress(
                 ) => return Error(Invalid),
             }
         } else if let Some(mut d) = zstd {
-            match std.zstd.decode_step(mut d, mut piece, input, lo, list.len(input)) {
+            match std.zstd.decode_step(mut d, mut out, input, lo, list.len(input)) {
                 Ok(info) => info,
                 Error(TooLarge()) => return Error(clone(over_limit)),
                 Error(WindowTooLarge(_)) => return Error(WindowLimit),
@@ -594,8 +606,8 @@ fn decompress(
         lo += step.consumed
         decoded += step.produced
         if step.produced != 0 {
-            crc = std.crc32.update(crc, piece, 0, step.produced)
-            sink(take piece)?
+            crc = std.crc32.update(crc, out, known, known + step.produced)
+            drain(mut out)?
         }
         if step.stop == Done {
             let packed = at - start - (list.len(input) - lo)
@@ -614,11 +626,12 @@ fn transfer(
     caps: limits.Limits,
     mut budget: limits.Budget,
     source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
-    sink: scoped fn(take Bytes) -> Result[(), limits.Error] waits,
+    mut out: Bytes,
+    drain: scoped fn(mut Bytes) -> Result[(), limits.Error] waits,
 ) -> Result[(), limits.Error] waits {
     let end = start + rec.numbers.packed
     let decoded = if rec.method == Store {
-        copy_stored(start, end, mut budget, source, sink)?
+        copy_stored(start, end, mut budget, source, mut out, drain)?
     } else {
         decompress(
             rec.method,
@@ -629,7 +642,8 @@ fn transfer(
             Invalid,
             mut budget,
             source,
-            sink,
+            mut out,
+            drain,
         )?
     }
     if decoded.packed != rec.numbers.packed || decoded.size != rec.numbers.size {
@@ -655,15 +669,15 @@ fn read_entry(
 ) -> Result[(), limits.Error] waits {
     let item = member(rec)
     if rec.kind == SymbolicLink {
-        let mut target: Bytes = list.with_capacity(rec.numbers.size)
+        let mut target: Bytes = list.with_capacity(rec.numbers.size + 1)
         transfer(
             rec,
             at,
             caps,
             mut budget,
             source,
-            scoped fn(take chunk: Bytes) -> Result[(), limits.Error] {
-                list.append(mut target, chunk)
+            mut target,
+            scoped fn(mut _data: Bytes) -> Result[(), limits.Error] {
                 Ok(())
             },
         )?
@@ -678,14 +692,16 @@ fn read_entry(
         return Ok(())
     }
     receive(ZipEntry(take item))?
+    let mut out: Bytes = list.new()
     transfer(
         rec,
         at,
         caps,
         mut budget,
         source,
-        scoped fn(take chunk: Bytes) -> Result[(), limits.Error] waits {
-            receive(ZipData(take chunk))
+        mut out,
+        scoped fn(mut data: Bytes) -> Result[(), limits.Error] waits {
+            receive(ZipData(replace(mut data, [])))
         },
     )
 }
@@ -755,6 +771,7 @@ fn read_local_descriptor(
     let mut rec = take input_record
     let (max_output, over_limit) = limits.output_bound(budget, size - payload)?
     let mut contents: List[Bytes] = list.new()
+    let mut out: Bytes = list.new()
     let decoded = if rec.method == Store {
         // Store has no end marker. A directory or a local size is required.
         if rec.numbers.packed == 0 || rec.numbers.packed > size - payload {
@@ -767,8 +784,9 @@ fn read_local_descriptor(
             payload + rec.numbers.packed,
             mut budget,
             source,
-            scoped fn(take chunk: Bytes) -> Result[(), limits.Error] waits {
-                receive(ZipData(take chunk))
+            mut out,
+            scoped fn(mut data: Bytes) -> Result[(), limits.Error] waits {
+                receive(ZipData(replace(mut data, [])))
             },
         )?
     } else {
@@ -781,8 +799,9 @@ fn read_local_descriptor(
             over_limit,
             mut budget,
             source,
-            scoped fn(take chunk: Bytes) -> Result[(), limits.Error] {
-                buffer_chunk(mut contents, take chunk)
+            mut out,
+            scoped fn(mut data: Bytes) -> Result[(), limits.Error] {
+                buffer_chunk(mut contents, replace(mut data, []))
                 Ok(())
             },
         )?
