@@ -1,7 +1,8 @@
-// The probability trees share one allocation. Each length coder has two
-// choices, 16 low and middle trees of 8 nodes, and one high tree of 256.
-const IS_MATCH: u64 = 0
-
+// Every adaptive probability lives in one table, so a masked index needs no
+// bounds check. Each length coder has two choices, 16 low and 16 middle trees
+// of 8 nodes, and one high tree of 256. Trees start at even cells: a node's
+// two children then share a pair of cells, and a cell's parity is its bit.
+// The match bits of the 12 states come first, 16 cells each.
 const IS_REP: u64 = 192
 
 const REP0: u64 = 204
@@ -14,15 +15,18 @@ const REP_LONG: u64 = 240
 
 const SLOT: u64 = 432
 
-const SPECIAL: u64 = 688
+const ALIGN: u64 = 688
 
-const ALIGN: u64 = 802
+const LENGTH: u64 = 704
 
-const LENGTH: u64 = 818
+const REP_LENGTH: u64 = 1218
 
-const REP_LENGTH: u64 = 1332
+const LITERAL: u64 = 1732
 
-const LITERAL: u64 = 1846
+// Slots 4 to 13 have a tree of up to 32 nodes each.
+const SPECIAL: u64 = 14020
+
+const READ_AHEAD: u64 = 24
 
 type Decoder {
     state: u64,
@@ -31,6 +35,30 @@ type Decoder {
     literal_mask: u64,
     pos_mask: u64,
     clean: bool,
+}
+
+// The range coder. Both words hold 32 bits.
+type Range: plain {
+    width: u64,
+    code: u64,
+    at: u64,
+}
+
+// What the symbols of one chunk share. `rep0` is 0 after an overflowing distance.
+type Cursor {
+    write_at: u64,
+    start: u64,
+    end: u64,
+    input_end: u64,
+    state: u64,
+    rep0: u64,
+    rep1: u64,
+    rep2: u64,
+    rep3: u64,
+    lc: u64,
+    lc_shift: u64,
+    literal_mask: u64,
+    pos_mask: u64,
 }
 
 fn copy_match_at(mut out: Bytes, at: u64, dist: u64, len: u64) {
@@ -96,20 +124,568 @@ pkg fn copy_match(mut out: Bytes, dist: u64, len: u64) {
     copy_match_at(mut out, at, dist, len)
 }
 
-// floor((31 - p) / 32) = -floor(p / 32). Wrapping before the shift
-// adds a multiple of 2^59, which vanishes on truncation to u16.
-pkg fn adapt(p: u64, one: bool) -> u16 noalloc {
-    let target = if one {
-        31u64
-    } else {
-        2048u64
+// Decodes one bit by a branch, which lets the processor run ahead on a likely bit.
+fn likely(mut r: Range, mut probs: Inline[u16, 16384], input: Bytes, index: u64) -> bool noalloc {
+    let home = index & 16383
+    let p: u64 = int.widen(probs[home])
+    if r.width < 0x1000000 {
+        r.width <<= 8
+        r.code = (r.code << 8) | int.widen(input[r.at])
+        r.at = int.wrapping_add(r.at, 1)
     }
-    int.truncate(int.wrapping_add(p, int.wrapping_sub(target, p) >> 5))
+    let split = int.wrapping_mul(r.width >> 11, p)
+    if r.code < split {
+        r.width = split
+        probs[home] = int.truncate(int.wrapping_add(p, int.wrapping_sub(2048, p) >> 5))
+        return false
+    }
+    r.width = int.wrapping_sub(r.width, split)
+    r.code = int.wrapping_sub(r.code, split)
+    probs[home] = int.truncate(int.wrapping_sub(p, p >> 5))
+    true
 }
 
+// Decodes literals until a match begins (true), or the chunk or its input ends (false).
+//
+// A bit that is hard to predict is decoded without a branch. Both children of its node are
+// read before it is known, so the next bit waits for neither. The probability `p` falls by
+// p / 32 after a one and rises by (2048 - p) / 32 after a zero, which is p - (p - 2017) / 32
+// rounded down. That step is written out wherever it is used: a call for each bit would
+// cost more than the bit.
+fn literals(
+    mut r: Range,
+    mut c: Cursor,
+    mut probs: Inline[u16, 16384],
+    input: Bytes,
+    mut out: Bytes,
+) -> bool noalloc {
+    let mut q = r
+    let mut prev: u64 = if c.write_at == c.start {
+        0
+    } else {
+        int.widen(out[int.wrapping_sub(c.write_at, 1)])
+    }
+    while c.write_at < c.end && q.at <= c.input_end {
+        let pos = int.wrapping_sub(c.write_at, c.start)
+        if likely(mut q, mut probs, input, int.wrapping_add(c.state << 4, pos & c.pos_mask)) {
+            r = q
+            return true
+        }
+        let group = int.wrapping_add((pos & c.literal_mask) << c.lc, prev >> c.lc_shift)
+        let base = int.wrapping_add(LITERAL, int.wrapping_mul(group, 768))
+        if c.state < 7 {
+            let back = int.wrapping_sub(0, base)
+            let mut spot = int.wrapping_add(base, 1) & 16383
+            let mut p: u64 = int.widen(probs[spot])
+            for _ in 0u64 .. 8 {
+                let home = spot
+                let kid0 = int.wrapping_add(back, home << 1) & 16382
+                let kid1 = kid0 | 1
+                let p0: u64 = int.widen(probs[kid0])
+                let p1: u64 = int.widen(probs[kid1])
+                if q.width < 0x1000000 {
+                    q.width <<= 8
+                    q.code = (q.code << 8) | int.widen(input[q.at])
+                    q.at = int.wrapping_add(q.at, 1)
+                }
+                let split = int.wrapping_mul(q.width >> 11, p)
+                let rise = int.wrapping_sub(p, 2017)
+                let code = q.code
+                let width1 = int.wrapping_sub(q.width, split)
+                let code1 = int.wrapping_sub(code, split)
+                q.width = if code >= split {
+                    width1
+                } else {
+                    split
+                }
+                q.code = if code >= split {
+                    code1
+                } else {
+                    code
+                }
+                let pull = if code >= split {
+                    p
+                } else {
+                    rise
+                }
+                spot = if code >= split {
+                    kid1
+                } else {
+                    kid0
+                }
+                let next = if code >= split {
+                    p1
+                } else {
+                    p0
+                }
+                probs[home] = int.truncate(int.wrapping_sub(p, pull >> 5))
+                p = next
+            }
+            prev = int.wrapping_add(back, spot) & 255
+            c.state = int.saturating_sub(c.state, 3)
+        } else {
+            let prior: u64 = int.widen(out[int.wrapping_sub(c.write_at, c.rep0)])
+            // The byte at the last distance is a guess. While its bits hold, `mask` is 256 and
+            // selects the tree of the next guessed bit; after a miss it is 0.
+            let mut node = 1u64
+            let mut mask = 256u64
+            let mut rest = prior << 1
+            let mut spot = int.wrapping_add(int.wrapping_add(base, 257), rest & 256) & 16383
+            let mut p: u64 = int.widen(probs[spot])
+            while node < 256 {
+                let hit = rest & mask
+                let miss = mask ^ hit
+                rest <<= 1
+                node <<= 1
+                let row = int.wrapping_add(base, node)
+                let kid0 = int.wrapping_add(int.wrapping_add(row, miss), rest & miss) & 16382
+                let kid1 = (int.wrapping_add(int.wrapping_add(row, hit), rest & hit) & 16382) | 1
+                let p0: u64 = int.widen(probs[kid0])
+                let p1: u64 = int.widen(probs[kid1])
+                if q.width < 0x1000000 {
+                    q.width <<= 8
+                    q.code = (q.code << 8) | int.widen(input[q.at])
+                    q.at = int.wrapping_add(q.at, 1)
+                }
+                let split = int.wrapping_mul(q.width >> 11, p)
+                let rise = int.wrapping_sub(p, 2017)
+                let code = q.code
+                let width1 = int.wrapping_sub(q.width, split)
+                let code1 = int.wrapping_sub(code, split)
+                q.width = if code >= split {
+                    width1
+                } else {
+                    split
+                }
+                q.code = if code >= split {
+                    code1
+                } else {
+                    code
+                }
+                let pull = if code >= split {
+                    p
+                } else {
+                    rise
+                }
+                mask = if code >= split {
+                    hit
+                } else {
+                    miss
+                }
+                let home = spot
+                spot = if code >= split {
+                    kid1
+                } else {
+                    kid0
+                }
+                let next = if code >= split {
+                    p1
+                } else {
+                    p0
+                }
+                probs[home] = int.truncate(int.wrapping_sub(p, pull >> 5))
+                p = next
+                node |= spot & 1
+            }
+            prev = node & 255
+            c.state = if c.state < 10 {
+                int.wrapping_sub(c.state, 3)
+            } else {
+                int.wrapping_sub(c.state, 6)
+            }
+        }
+        out[c.write_at] = int.truncate(prev)
+        c.write_at = int.wrapping_add(c.write_at, 1)
+    }
+    r = q
+    false
+}
+
+// Decodes a match after its leading bit, leaves its distance in `rep0`, and returns its length.
+fn sequence(
+    mut r: Range,
+    mut c: Cursor,
+    mut probs: Inline[u16, 16384],
+    input: Bytes,
+    out: Bytes,
+) -> u64 noalloc {
+    let mut q = r
+    let context = int.wrapping_sub(c.write_at, c.start) & c.pos_mask
+    let state = c.state
+    let mut lengths = LENGTH
+    let fresh = !likely(mut q, mut probs, input, int.wrapping_add(IS_REP, state))
+    if !fresh {
+        lengths = REP_LENGTH
+        if likely(mut q, mut probs, input, int.wrapping_add(REP0, state)) {
+            recall(mut q, mut c, mut probs, input)
+        } else if !likely(
+            mut q,
+            mut probs,
+            input,
+            int.wrapping_add(int.wrapping_add(REP_LONG, state << 4), context),
+        ) {
+            c.state = if state < 7 {
+                9
+            } else {
+                11
+            }
+            r = q
+            return 1
+        }
+    }
+    // Lengths repeat a lot, so branches predict their bits well.
+    let mut base = int.wrapping_add(int.wrapping_add(lengths, 2), context << 3)
+    let mut limit = 8u64
+    let mut bias = 6u64
+    if likely(mut q, mut probs, input, lengths) {
+        if likely(mut q, mut probs, input, int.wrapping_add(lengths, 1)) {
+            base = int.wrapping_add(lengths, 258)
+            limit = 256
+            bias = 238
+        } else {
+            base = int.wrapping_add(base, 128)
+            bias = int.wrapping_sub(0, 2)
+        }
+    }
+    let mut node = 1u64
+    while node < limit {
+        let home = int.wrapping_add(base, node) & 16383
+        let p: u64 = int.widen(probs[home])
+        if q.width < 0x1000000 {
+            q.width <<= 8
+            q.code = (q.code << 8) | int.widen(input[q.at])
+            q.at = int.wrapping_add(q.at, 1)
+        }
+        let split = int.wrapping_mul(q.width >> 11, p)
+        if q.code < split {
+            q.width = split
+            probs[home] = int.truncate(int.wrapping_add(p, int.wrapping_sub(2048, p) >> 5))
+            node <<= 1
+        } else {
+            q.width = int.wrapping_sub(q.width, split)
+            q.code = int.wrapping_sub(q.code, split)
+            probs[home] = int.truncate(int.wrapping_sub(p, p >> 5))
+            node = (node << 1) | 1
+        }
+    }
+    let len = int.wrapping_sub(node, bias)
+    if !fresh {
+        c.state = if state < 7 {
+            8
+        } else {
+            11
+        }
+        r = q
+        return len
+    }
+    c.state = if state < 7 {
+        7
+    } else {
+        10
+    }
+    c.rep3 = c.rep2
+    c.rep2 = c.rep1
+    c.rep1 = c.rep0
+    // The top two bits of a slot are the rough size of the distance and predict well.
+    let slots = int.wrapping_add(SLOT, order.min(int.wrapping_sub(len, 2), 3u64) << 6)
+    node = 1
+    while node < 4 {
+        let home = int.wrapping_add(slots, node) & 16383
+        let p: u64 = int.widen(probs[home])
+        if q.width < 0x1000000 {
+            q.width <<= 8
+            q.code = (q.code << 8) | int.widen(input[q.at])
+            q.at = int.wrapping_add(q.at, 1)
+        }
+        let split = int.wrapping_mul(q.width >> 11, p)
+        if q.code < split {
+            q.width = split
+            probs[home] = int.truncate(int.wrapping_add(p, int.wrapping_sub(2048, p) >> 5))
+            node <<= 1
+        } else {
+            q.width = int.wrapping_sub(q.width, split)
+            q.code = int.wrapping_sub(q.code, split)
+            probs[home] = int.truncate(int.wrapping_sub(p, p >> 5))
+            node = (node << 1) | 1
+        }
+    }
+    let mut slot = 0u64
+    {
+        let back = int.wrapping_sub(0, slots)
+        let mut spot = int.wrapping_add(slots, node) & 16383
+        let mut p: u64 = int.widen(probs[spot])
+        for _ in 0u64 .. 4 {
+            let home = spot
+            let kid0 = int.wrapping_add(back, home << 1) & 16382
+            let kid1 = kid0 | 1
+            let p0: u64 = int.widen(probs[kid0])
+            let p1: u64 = int.widen(probs[kid1])
+            if q.width < 0x1000000 {
+                q.width <<= 8
+                q.code = (q.code << 8) | int.widen(input[q.at])
+                q.at = int.wrapping_add(q.at, 1)
+            }
+            let split = int.wrapping_mul(q.width >> 11, p)
+            let rise = int.wrapping_sub(p, 2017)
+            let code = q.code
+            let width1 = int.wrapping_sub(q.width, split)
+            let code1 = int.wrapping_sub(code, split)
+            q.width = if code >= split {
+                width1
+            } else {
+                split
+            }
+            q.code = if code >= split {
+                code1
+            } else {
+                code
+            }
+            let pull = if code >= split {
+                p
+            } else {
+                rise
+            }
+            spot = if code >= split {
+                kid1
+            } else {
+                kid0
+            }
+            let next = if code >= split {
+                p1
+            } else {
+                p0
+            }
+            probs[home] = int.truncate(int.wrapping_sub(p, pull >> 5))
+            p = next
+        }
+        slot = int.wrapping_sub(int.wrapping_add(back, spot), 64)
+    }
+    // Slots below 4 are distances. Others give the top two bits and the number of the rest.
+    let mut dist = slot
+    if slot >= 4 {
+        let bits = int.wrapping_sub(slot >> 1, 1)
+        dist = int.wrapping_add(2, slot & 1)
+        if slot < 14 {
+            // Every remaining bit comes from a tree, lowest first.
+            let base = int.wrapping_add(int.wrapping_sub(SPECIAL, 128), slot << 5)
+            let mut value = dist << bits
+            let mut place = 1u64
+            let end = 1u64 << bits
+            let back = int.wrapping_sub(0, base)
+            let mut spot = int.wrapping_add(base, 1) & 16383
+            let mut p: u64 = int.widen(probs[spot])
+            while place < end {
+                let home = spot
+                let kid0 = int.wrapping_add(back, home << 1) & 16382
+                let kid1 = kid0 | 1
+                let p0: u64 = int.widen(probs[kid0])
+                let p1: u64 = int.widen(probs[kid1])
+                if q.width < 0x1000000 {
+                    q.width <<= 8
+                    q.code = (q.code << 8) | int.widen(input[q.at])
+                    q.at = int.wrapping_add(q.at, 1)
+                }
+                let split = int.wrapping_mul(q.width >> 11, p)
+                let rise = int.wrapping_sub(p, 2017)
+                let code = q.code
+                let value1 = value | place
+                let width1 = int.wrapping_sub(q.width, split)
+                let code1 = int.wrapping_sub(code, split)
+                q.width = if code >= split {
+                    width1
+                } else {
+                    split
+                }
+                q.code = if code >= split {
+                    code1
+                } else {
+                    code
+                }
+                let pull = if code >= split {
+                    p
+                } else {
+                    rise
+                }
+                spot = if code >= split {
+                    kid1
+                } else {
+                    kid0
+                }
+                value = if code >= split {
+                    value1
+                } else {
+                    value
+                }
+                let next = if code >= split {
+                    p1
+                } else {
+                    p0
+                }
+                probs[home] = int.truncate(int.wrapping_sub(p, pull >> 5))
+                p = next
+                place <<= 1
+            }
+            dist = value
+        } else {
+            // All but the last four are even odds, highest first.
+            let mut left = int.wrapping_sub(bits, 4)
+            while left > 0 {
+                if q.width < 0x1000000 {
+                    q.width <<= 8
+                    q.code = (q.code << 8) | int.widen(input[q.at])
+                    q.at = int.wrapping_add(q.at, 1)
+                }
+                q.width >>= 1
+                let code = q.code
+                let code1 = int.wrapping_sub(code, q.width)
+                let dist0 = dist << 1
+                let dist1 = dist0 | 1
+                q.code = if code >= q.width {
+                    code1
+                } else {
+                    code
+                }
+                dist = if code >= q.width {
+                    dist1
+                } else {
+                    dist0
+                }
+                left = int.wrapping_sub(left, 1)
+            }
+            dist <<= 4
+            list.prefetch(out, int.wrapping_sub(int.wrapping_sub(c.write_at, dist), 1))
+            // Halving an odd width drops a value that only damaged input uses.
+            if q.code >= q.width {
+                c.rep0 = 0
+                r = q
+                return len
+            }
+            // The last four come lowest first, so a table of nibbles reverses them.
+            let back = int.wrapping_sub(0, ALIGN)
+            let mut spot = int.wrapping_add(ALIGN, 1) & 16383
+            let mut p: u64 = int.widen(probs[spot])
+            for _ in 0u64 .. 4 {
+                let home = spot
+                let kid0 = int.wrapping_add(back, home << 1) & 16382
+                let kid1 = kid0 | 1
+                let p0: u64 = int.widen(probs[kid0])
+                let p1: u64 = int.widen(probs[kid1])
+                if q.width < 0x1000000 {
+                    q.width <<= 8
+                    q.code = (q.code << 8) | int.widen(input[q.at])
+                    q.at = int.wrapping_add(q.at, 1)
+                }
+                let split = int.wrapping_mul(q.width >> 11, p)
+                let rise = int.wrapping_sub(p, 2017)
+                let code = q.code
+                let width1 = int.wrapping_sub(q.width, split)
+                let code1 = int.wrapping_sub(code, split)
+                q.width = if code >= split {
+                    width1
+                } else {
+                    split
+                }
+                q.code = if code >= split {
+                    code1
+                } else {
+                    code
+                }
+                let pull = if code >= split {
+                    p
+                } else {
+                    rise
+                }
+                spot = if code >= split {
+                    kid1
+                } else {
+                    kid0
+                }
+                let next = if code >= split {
+                    p1
+                } else {
+                    p0
+                }
+                probs[home] = int.truncate(int.wrapping_sub(p, pull >> 5))
+                p = next
+            }
+            dist = int.wrapping_add(
+                dist,
+                (0xf7b3d591e6a2c480 >> ((int.wrapping_add(back, spot) & 15) << 2)) & 15,
+            )
+        }
+    }
+    c.rep0 = int.wrapping_add(dist, 1)
+    r = q
+    len
+}
+
+// Moves the second, third or fourth last distance to the front.
+cold fn recall(mut r: Range, mut c: Cursor, mut probs: Inline[u16, 16384], input: Bytes) noalloc {
+    let mut q = r
+    let mut dist = c.rep1
+    if likely(mut q, mut probs, input, int.wrapping_add(REP1, c.state)) {
+        dist = c.rep2
+        if likely(mut q, mut probs, input, int.wrapping_add(REP2, c.state)) {
+            dist = c.rep3
+            c.rep3 = c.rep2
+        }
+        c.rep2 = c.rep1
+    }
+    c.rep1 = c.rep0
+    c.rep0 = dist
+    r = q
+}
+
+// Copies a match into the bytes already made for it, ahead of `end`.
+fn paste(mut out: Bytes, at: u64, end: u64, dist: u64, len: u64) {
+    if dist >= 32 && len <= 32 && int.wrapping_add(at, 32) <= end {
+        let v: Simd[u8, 32] = list.lanes(out, int.wrapping_sub(at, dist))
+        list.set_lanes(mut out, at, v)
+        return
+    }
+    if dist == 1 {
+        let byte = out[int.wrapping_sub(at, 1)]
+        list.fill_slice(mut out, at, len, byte)
+        return
+    }
+    copy_match_at(mut out, at, dist, len)
+}
+
+// A symbol may read up to 21 bytes past its chunk before the check that follows it, so a
+// chunk too near the end of the input is decoded from a padded copy.
 fn compressed(
     mut d: Decoder,
-    mut probs: List[u16],
+    mut probs: Inline[u16, 16384],
+    input: Bytes,
+    input_start: u64,
+    input_end: u64,
+    mut out: Bytes,
+    start: u64,
+    dictionary: u64,
+    count: u64,
+) -> Result[(), limits.Error] {
+    if list.len(input) - input_end >= READ_AHEAD {
+        return symbols(
+            mut d,
+            mut probs,
+            input,
+            input_start,
+            input_end,
+            mut out,
+            start,
+            dictionary,
+            count,
+        )
+    }
+    let mut padded: Bytes = list.with_capacity(input_end - input_start + READ_AHEAD)
+    list.append(mut padded, list.slice(input, input_start, input_end))
+    list.fill(mut padded, READ_AHEAD, 0)
+    symbols(mut d, mut probs, padded, 0, input_end - input_start, mut out, start, dictionary, count)
+}
+
+fn symbols(
+    mut d: Decoder,
+    mut probs: Inline[u16, 16384],
     input: Bytes,
     input_start: u64,
     input_end: u64,
@@ -126,619 +702,70 @@ fn compressed(
         return Error(Invalid)
     }
     d.clean = false
-    let mut at = input_start + 5
-    let mut code: u64 = int.widen(init_code)
-    let mut width = 0xffffffffu64
-    let mut state = d.state
-    let mut rep0 = d.reps[0]
-    let mut rep1 = d.reps[1]
-    let mut rep2 = d.reps[2]
-    let mut rep3 = d.reps[3]
-    let lc = d.lc
-    let lc_shift = 8 - lc
-    let literal_mask = d.literal_mask
-    let pos_mask = d.pos_mask
-    let mut write_at = list.len(out)
+    let mut r = Range(width: 0xffffffff, code: int.widen(init_code), at: input_start + 5)
+    let write_at = list.len(out)
     list.fill(mut out, count, 0)
     let end = int.wrapping_add(write_at, count)
-    while write_at < end {
-        let pos = int.wrapping_sub(write_at, start)
-        let context = pos & pos_mask
-        let match_idx = int.wrapping_add(state << 4, context)
-        if width < 0x1000000 {
-            if at >= input_end {
-                return Error(Truncated)
-            }
-            width <<= 8
-            code = (code << 8) | int.widen(input[at])
-            at = int.wrapping_add(at, 1)
-        }
-        let pm: u64 = int.widen(probs[match_idx])
-        let sm = int.wrapping_mul(width >> 11, pm)
-        if code < sm {
-            width = sm
-            probs[match_idx] = int.truncate(int.wrapping_add(pm, int.wrapping_sub(2048, pm) >> 5))
-            let prev: u64 = if pos == 0 {
-                0
-            } else {
-                int.widen(out[int.wrapping_sub(write_at, 1)])
-            }
-            let lit_ctx = int.wrapping_add((pos & literal_mask) << lc, prev >> lc_shift)
-            let base = int.wrapping_add(LITERAL, int.wrapping_mul(lit_ctx, 768))
-            let mut node = 1u64
-            if state >= 7 {
-                let mut prior: u64 = int.widen(out[int.wrapping_sub(write_at, rep0)])
-                while node < 256 {
-                    let expected = (prior >> 7) & 1
-                    prior <<= 1
-                    if width < 0x1000000 {
-                        if at >= input_end {
-                            return Error(Truncated)
-                        }
-                        width <<= 8
-                        code = (code << 8) | int.widen(input[at])
-                        at = int.wrapping_add(at, 1)
-                    }
-                    let idx = int.wrapping_add(
-                        int.wrapping_add(base, int.wrapping_add(256, expected << 8)),
-                        node,
-                    )
-                    let p: u64 = int.widen(probs[idx])
-                    let split = int.wrapping_mul(width >> 11, p)
-                    let old_code = code
-                    let w1 = int.wrapping_sub(width, split)
-                    let c1 = int.wrapping_sub(old_code, split)
-                    width = if old_code >= split {
-                        w1
-                    } else {
-                        split
-                    }
-                    code = if old_code >= split {
-                        c1
-                    } else {
-                        old_code
-                    }
-                    probs[idx] = adapt(p, old_code >= split)
-                    let b = if old_code >= split {
-                        1u64
-                    } else {
-                        0u64
-                    }
-                    node = (node << 1) | b
-                    if b != expected {
-                        break
-                    }
-                }
-            }
-            while node < 256 {
-                if width < 0x1000000 {
-                    if at >= input_end {
-                        return Error(Truncated)
-                    }
-                    width <<= 8
-                    code = (code << 8) | int.widen(input[at])
-                    at = int.wrapping_add(at, 1)
-                }
-                let idx = int.wrapping_add(base, node)
-                let p: u64 = int.widen(probs[idx])
-                let split = int.wrapping_mul(width >> 11, p)
-                let old_code = code
-                let w1 = int.wrapping_sub(width, split)
-                let c1 = int.wrapping_sub(old_code, split)
-                width = if old_code >= split {
-                    w1
-                } else {
-                    split
-                }
-                code = if old_code >= split {
-                    c1
-                } else {
-                    old_code
-                }
-                let n0 = node << 1
-                let n1 = n0 | 1
-                node = if old_code >= split {
-                    n1
-                } else {
-                    n0
-                }
-                probs[idx] = adapt(p, old_code >= split)
-            }
-            state = if state < 4 {
-                0
-            } else if state < 10 {
-                int.wrapping_sub(state, 3)
-            } else {
-                int.wrapping_sub(state, 6)
-            }
-            out[write_at] = int.truncate(node)
-            write_at = int.wrapping_add(write_at, 1)
-        } else {
-            width = int.wrapping_sub(width, sm)
-            code = int.wrapping_sub(code, sm)
-            probs[match_idx] = int.truncate(int.wrapping_sub(pm, pm >> 5))
-            if width < 0x1000000 {
-                if at >= input_end {
-                    return Error(Truncated)
-                }
-                width <<= 8
-                code = (code << 8) | int.widen(input[at])
-                at = int.wrapping_add(at, 1)
-            }
-            let rep_idx = int.wrapping_add(IS_REP, state)
-            let pr: u64 = int.widen(probs[rep_idx])
-            let sr = int.wrapping_mul(width >> 11, pr)
-            let mut is_normal = false
-            let mut len_base = REP_LENGTH
-            let mut short_rep = false
-            if code < sr {
-                width = sr
-                probs[rep_idx] = int.truncate(int.wrapping_add(pr, int.wrapping_sub(2048, pr) >> 5))
-                is_normal = true
-                len_base = LENGTH
-            } else {
-                width = int.wrapping_sub(width, sr)
-                code = int.wrapping_sub(code, sr)
-                probs[rep_idx] = int.truncate(int.wrapping_sub(pr, pr >> 5))
-                if width < 0x1000000 {
-                    if at >= input_end {
-                        return Error(Truncated)
-                    }
-                    width <<= 8
-                    code = (code << 8) | int.widen(input[at])
-                    at = int.wrapping_add(at, 1)
-                }
-                let r0_idx = int.wrapping_add(REP0, state)
-                let pr0: u64 = int.widen(probs[r0_idx])
-                let sr0 = int.wrapping_mul(width >> 11, pr0)
-                if code < sr0 {
-                    width = sr0
-                    probs[
-                        r0_idx
-                    ] = int.truncate(int.wrapping_add(pr0, int.wrapping_sub(2048, pr0) >> 5))
-                    if width < 0x1000000 {
-                        if at >= input_end {
-                            return Error(Truncated)
-                        }
-                        width <<= 8
-                        code = (code << 8) | int.widen(input[at])
-                        at = int.wrapping_add(at, 1)
-                    }
-                    let rl_idx = int.wrapping_add(int.wrapping_add(REP_LONG, state << 4), context)
-                    let prl: u64 = int.widen(probs[rl_idx])
-                    let srl = int.wrapping_mul(width >> 11, prl)
-                    if code < srl {
-                        width = srl
-                        probs[
-                            rl_idx
-                        ] = int.truncate(int.wrapping_add(prl, int.wrapping_sub(2048, prl) >> 5))
-                        state = if state < 7 {
-                            9
-                        } else {
-                            11
-                        }
-                        short_rep = true
-                    } else {
-                        width = int.wrapping_sub(width, srl)
-                        code = int.wrapping_sub(code, srl)
-                        probs[rl_idx] = int.truncate(int.wrapping_sub(prl, prl >> 5))
-                    }
-                } else {
-                    width = int.wrapping_sub(width, sr0)
-                    code = int.wrapping_sub(code, sr0)
-                    probs[r0_idx] = int.truncate(int.wrapping_sub(pr0, pr0 >> 5))
-                    if width < 0x1000000 {
-                        if at >= input_end {
-                            return Error(Truncated)
-                        }
-                        width <<= 8
-                        code = (code << 8) | int.widen(input[at])
-                        at = int.wrapping_add(at, 1)
-                    }
-                    let r1_idx = int.wrapping_add(REP1, state)
-                    let pr1: u64 = int.widen(probs[r1_idx])
-                    let sr1 = int.wrapping_mul(width >> 11, pr1)
-                    if code < sr1 {
-                        width = sr1
-                        probs[
-                            r1_idx
-                        ] = int.truncate(int.wrapping_add(pr1, int.wrapping_sub(2048, pr1) >> 5))
-                        let dist = rep1
-                        rep1 = rep0
-                        rep0 = dist
-                    } else {
-                        width = int.wrapping_sub(width, sr1)
-                        code = int.wrapping_sub(code, sr1)
-                        probs[r1_idx] = int.truncate(int.wrapping_sub(pr1, pr1 >> 5))
-                        if width < 0x1000000 {
-                            if at >= input_end {
-                                return Error(Truncated)
-                            }
-                            width <<= 8
-                            code = (code << 8) | int.widen(input[at])
-                            at = int.wrapping_add(at, 1)
-                        }
-                        let r2_idx = int.wrapping_add(REP2, state)
-                        let pr2: u64 = int.widen(probs[r2_idx])
-                        let sr2 = int.wrapping_mul(width >> 11, pr2)
-                        if code < sr2 {
-                            width = sr2
-                            probs[
-                                r2_idx
-                            ] = int
-                                .truncate(int.wrapping_add(pr2, int.wrapping_sub(2048, pr2) >> 5))
-                            let dist = rep2
-                            rep2 = rep1
-                            rep1 = rep0
-                            rep0 = dist
-                        } else {
-                            width = int.wrapping_sub(width, sr2)
-                            code = int.wrapping_sub(code, sr2)
-                            probs[r2_idx] = int.truncate(int.wrapping_sub(pr2, pr2 >> 5))
-                            let dist = rep3
-                            rep3 = rep2
-                            rep2 = rep1
-                            rep1 = rep0
-                            rep0 = dist
-                        }
-                    }
-                }
-            }
-            if short_rep {
-                if rep0 > pos || rep0 > dictionary {
-                    return Error(Invalid)
-                }
-                out[write_at] = out[int.wrapping_sub(write_at, rep0)]
-                write_at = int.wrapping_add(write_at, 1)
-            } else {
-                let mut tree_base = 0u64
-                let mut tree_limit = 8u64
-                let mut len_add = 2u64
-                if width < 0x1000000 {
-                    if at >= input_end {
-                        return Error(Truncated)
-                    }
-                    width <<= 8
-                    code = (code << 8) | int.widen(input[at])
-                    at = int.wrapping_add(at, 1)
-                }
-                let pl0: u64 = int.widen(probs[len_base])
-                let sl0 = int.wrapping_mul(width >> 11, pl0)
-                if code < sl0 {
-                    width = sl0
-                    probs[
-                        len_base
-                    ] = int.truncate(int.wrapping_add(pl0, int.wrapping_sub(2048, pl0) >> 5))
-                    tree_base = int.wrapping_add(int.wrapping_add(len_base, 2), context << 3)
-                } else {
-                    width = int.wrapping_sub(width, sl0)
-                    code = int.wrapping_sub(code, sl0)
-                    probs[len_base] = int.truncate(int.wrapping_sub(pl0, pl0 >> 5))
-                    if width < 0x1000000 {
-                        if at >= input_end {
-                            return Error(Truncated)
-                        }
-                        width <<= 8
-                        code = (code << 8) | int.widen(input[at])
-                        at = int.wrapping_add(at, 1)
-                    }
-                    let len1_idx = int.wrapping_add(len_base, 1)
-                    let pl1: u64 = int.widen(probs[len1_idx])
-                    let sl1 = int.wrapping_mul(width >> 11, pl1)
-                    if code < sl1 {
-                        width = sl1
-                        probs[
-                            len1_idx
-                        ] = int.truncate(int.wrapping_add(pl1, int.wrapping_sub(2048, pl1) >> 5))
-                        tree_base = int.wrapping_add(int.wrapping_add(len_base, 130), context << 3)
-                        len_add = 10
-                    } else {
-                        width = int.wrapping_sub(width, sl1)
-                        code = int.wrapping_sub(code, sl1)
-                        probs[len1_idx] = int.truncate(int.wrapping_sub(pl1, pl1 >> 5))
-                        tree_base = int.wrapping_add(len_base, 258)
-                        tree_limit = 256
-                        len_add = 18
-                    }
-                }
-                let mut lnode = 1u64
-                while lnode < tree_limit {
-                    if width < 0x1000000 {
-                        if at >= input_end {
-                            return Error(Truncated)
-                        }
-                        width <<= 8
-                        code = (code << 8) | int.widen(input[at])
-                        at = int.wrapping_add(at, 1)
-                    }
-                    let idx = int.wrapping_add(tree_base, lnode)
-                    let p: u64 = int.widen(probs[idx])
-                    let split = int.wrapping_mul(width >> 11, p)
-                    let old_code = code
-                    let w1 = int.wrapping_sub(width, split)
-                    let c1 = int.wrapping_sub(old_code, split)
-                    width = if old_code >= split {
-                        w1
-                    } else {
-                        split
-                    }
-                    code = if old_code >= split {
-                        c1
-                    } else {
-                        old_code
-                    }
-                    let n0 = lnode << 1
-                    let n1 = n0 | 1
-                    lnode = if old_code >= split {
-                        n1
-                    } else {
-                        n0
-                    }
-                    probs[idx] = adapt(p, old_code >= split)
-                }
-                let len = int.wrapping_add(int.wrapping_sub(lnode, tree_limit), len_add)
-                if is_normal {
-                    let slot_base = int.wrapping_add(
-                        SLOT,
-                        order.min(int.wrapping_sub(len, 2), 3u64) << 6,
-                    )
-                    let mut snode = 1u64
-                    while snode < 64 {
-                        if width < 0x1000000 {
-                            if at >= input_end {
-                                return Error(Truncated)
-                            }
-                            width <<= 8
-                            code = (code << 8) | int.widen(input[at])
-                            at = int.wrapping_add(at, 1)
-                        }
-                        let idx = int.wrapping_add(slot_base, snode)
-                        let p: u64 = int.widen(probs[idx])
-                        let split = int.wrapping_mul(width >> 11, p)
-                        let old_code = code
-                        let w1 = int.wrapping_sub(width, split)
-                        let c1 = int.wrapping_sub(old_code, split)
-                        width = if old_code >= split {
-                            w1
-                        } else {
-                            split
-                        }
-                        code = if old_code >= split {
-                            c1
-                        } else {
-                            old_code
-                        }
-                        let n0 = snode << 1
-                        let n1 = n0 | 1
-                        snode = if old_code >= split {
-                            n1
-                        } else {
-                            n0
-                        }
-                        probs[idx] = adapt(p, old_code >= split)
-                    }
-                    let slot = int.wrapping_sub(snode, 64)
-                    let dist = if slot < 4 {
-                        int.wrapping_add(slot, 1)
-                    } else {
-                        let bits = int.wrapping_sub(slot >> 1, 1)
-                        let mut value = int.wrapping_add(2, slot & 1)
-                        if slot < 14 {
-                            value <<= bits
-                            let rbase = int.wrapping_sub(
-                                int.wrapping_add(SPECIAL, value),
-                                int.wrapping_add(slot, 1),
-                            )
-                            let mut rnode = 1u64
-                            let mut extra = 0u64
-                            let mut i = 0u64
-                            while i < bits {
-                                if width < 0x1000000 {
-                                    if at >= input_end {
-                                        return Error(Truncated)
-                                    }
-                                    width <<= 8
-                                    code = (code << 8) | int.widen(input[at])
-                                    at = int.wrapping_add(at, 1)
-                                }
-                                let idx = int.wrapping_add(rbase, rnode)
-                                let p: u64 = int.widen(probs[idx])
-                                let split = int.wrapping_mul(width >> 11, p)
-                                let old_code = code
-                                let w1 = int.wrapping_sub(width, split)
-                                let c1 = int.wrapping_sub(old_code, split)
-                                width = if old_code >= split {
-                                    w1
-                                } else {
-                                    split
-                                }
-                                code = if old_code >= split {
-                                    c1
-                                } else {
-                                    old_code
-                                }
-                                let n0 = rnode << 1
-                                let n1 = n0 | 1
-                                rnode = if old_code >= split {
-                                    n1
-                                } else {
-                                    n0
-                                }
-                                let e1 = extra | (1u64 << i)
-                                extra = if old_code >= split {
-                                    e1
-                                } else {
-                                    extra
-                                }
-                                probs[idx] = adapt(p, old_code >= split)
-                                i = int.wrapping_add(i, 1)
-                            }
-                            int.wrapping_add(int.wrapping_add(value, extra), 1)
-                        } else {
-                            let mut rem = int.wrapping_sub(bits, 4)
-                            while rem > 0 {
-                                if width < 0x1000000 {
-                                    if at >= input_end {
-                                        return Error(Truncated)
-                                    }
-                                    width <<= 8
-                                    code = (code << 8) | int.widen(input[at])
-                                    at = int.wrapping_add(at, 1)
-                                }
-                                width >>= 1
-                                let old_code = code
-                                let c1 = int.wrapping_sub(old_code, width)
-                                let v0 = value << 1
-                                let v1 = v0 | 1
-                                code = if old_code >= width {
-                                    c1
-                                } else {
-                                    old_code
-                                }
-                                value = if old_code >= width {
-                                    v1
-                                } else {
-                                    v0
-                                }
-                                if code >= width {
-                                    return Error(Invalid)
-                                }
-                                rem = int.wrapping_sub(rem, 1)
-                            }
-                            let mut anode = 1u64
-                            let mut aextra = 0u64
-                            let mut i = 0u64
-                            while i < 4 {
-                                if width < 0x1000000 {
-                                    if at >= input_end {
-                                        return Error(Truncated)
-                                    }
-                                    width <<= 8
-                                    code = (code << 8) | int.widen(input[at])
-                                    at = int.wrapping_add(at, 1)
-                                }
-                                let idx = int.wrapping_add(ALIGN, anode)
-                                let p: u64 = int.widen(probs[idx])
-                                let split = int.wrapping_mul(width >> 11, p)
-                                let old_code = code
-                                let w1 = int.wrapping_sub(width, split)
-                                let c1 = int.wrapping_sub(old_code, split)
-                                width = if old_code >= split {
-                                    w1
-                                } else {
-                                    split
-                                }
-                                code = if old_code >= split {
-                                    c1
-                                } else {
-                                    old_code
-                                }
-                                let n0 = anode << 1
-                                let n1 = n0 | 1
-                                anode = if old_code >= split {
-                                    n1
-                                } else {
-                                    n0
-                                }
-                                let e1 = aextra | (1u64 << i)
-                                aextra = if old_code >= split {
-                                    e1
-                                } else {
-                                    aextra
-                                }
-                                probs[idx] = adapt(p, old_code >= split)
-                                i = int.wrapping_add(i, 1)
-                            }
-                            int.wrapping_add(int.wrapping_add(value << 4, aextra), 1)
-                        }
-                    }
-                    rep3 = rep2
-                    rep2 = rep1
-                    rep1 = rep0
-                    rep0 = dist
-                    state = if state < 7 {
-                        7
-                    } else {
-                        10
-                    }
-                } else {
-                    state = if state < 7 {
-                        8
-                    } else {
-                        11
-                    }
-                }
-                if rep0 > pos || rep0 > dictionary || len > int.wrapping_sub(end, write_at) {
-                    return Error(Invalid)
-                }
-                if rep0 == 1 {
-                    let byte = out[int.wrapping_sub(write_at, 1)]
-                    if len <= 8 && int.wrapping_add(write_at, 8) <= end {
-                        let word = int.wrapping_mul(int.widen(byte), 0x0101010101010101u64)
-                        list.set_word_le(mut out, write_at, word)
-                    } else if len <= 16 && int.wrapping_add(write_at, 16) <= end {
-                        let word = int.wrapping_mul(int.widen(byte), 0x0101010101010101u64)
-                        list.set_word_le(mut out, write_at, word)
-                        list.set_word_le(mut out, int.wrapping_add(write_at, 8), word)
-                    } else {
-                        list.fill_slice(mut out, write_at, len, byte)
-                    }
-                } else if rep0 >= 8 && len <= 8 && int.wrapping_add(write_at, 8) <= end {
-                    list.set_word_le(
-                        mut out,
-                        write_at,
-                        list.word_le::[u64](out, int.wrapping_sub(write_at, rep0)),
-                    )
-                } else if rep0 >= 16 && len <= 16 && int.wrapping_add(write_at, 16) <= end {
-                    let v: Simd[u8, 16] = list.lanes(out, int.wrapping_sub(write_at, rep0))
-                    list.set_lanes(mut out, write_at, v)
-                } else if rep0 >= 8 && len <= 16 && int.wrapping_add(write_at, 16) <= end {
-                    let src = int.wrapping_sub(write_at, rep0)
-                    list.set_word_le(mut out, write_at, list.word_le::[u64](out, src))
-                    list.set_word_le(
-                        mut out,
-                        int.wrapping_add(write_at, 8),
-                        list.word_le::[u64](out, int.wrapping_add(src, 8)),
-                    )
-                } else if rep0 == 2 && len <= 8 && int.wrapping_add(write_at, 8) <= end {
-                    let w16: u64 = int
-                        .widen(list.word_le::[u16](out, int.wrapping_sub(write_at, 2)))
-                    list.set_word_le(
-                        mut out,
-                        write_at,
-                        int.wrapping_mul(w16, 0x0001000100010001u64),
-                    )
-                } else if rep0 == 4 && len <= 8 && int.wrapping_add(write_at, 8) <= end {
-                    let w32: u64 = int
-                        .widen(list.word_le::[u32](out, int.wrapping_sub(write_at, 4)))
-                    list.set_word_le(mut out, write_at, w32 | (w32 << 32))
-                } else {
-                    copy_match_at(mut out, write_at, rep0, len)
-                }
-                write_at = int.wrapping_add(write_at, len)
-            }
-        }
-    }
-    if width < 0x1000000 {
-        if at >= input_end {
+    let mut c = Cursor(
+        write_at: write_at,
+        start: start,
+        end: end,
+        input_end: input_end,
+        state: d.state,
+        rep0: d.reps[0],
+        rep1: d.reps[1],
+        rep2: d.reps[2],
+        rep3: d.reps[3],
+        lc: d.lc,
+        lc_shift: 8 - d.lc,
+        literal_mask: d.literal_mask,
+        pos_mask: d.pos_mask,
+    )
+    while c.write_at < end {
+        if r.at > input_end {
             return Error(Truncated)
         }
-        width <<= 8
-        code = (code << 8) | int.widen(input[at])
-        at = int.wrapping_add(at, 1)
+        if !literals(mut r, mut c, mut probs, input, mut out) {
+            continue
+        }
+        let len = sequence(mut r, mut c, mut probs, input, out)
+        let write_at = c.write_at
+        let rep0 = c.rep0
+        let pos = int.wrapping_sub(write_at, start)
+        // Zero stands for a direct-bit overflow and wraps above every limit.
+        if int.wrapping_sub(rep0, 1) >= order.min(pos, dictionary)
+            || len > int.wrapping_sub(end, write_at) {
+            return Error(
+                if r.at > input_end {
+                    Truncated
+                } else {
+                    Invalid
+                },
+            )
+        }
+        paste(mut out, write_at, end, rep0, len)
+        c.write_at = int.wrapping_add(write_at, len)
     }
-    if at != input_end || code != 0 {
+    if r.width < 0x1000000 {
+        r.code = (r.code << 8) | int.widen(input[r.at])
+        r.at = int.wrapping_add(r.at, 1)
+    }
+    if r.at > input_end {
+        return Error(Truncated)
+    }
+    if r.at != input_end || r.code != 0 {
         return Error(Invalid)
     }
-    d.state = state
-    d.reps[0] = rep0
-    d.reps[1] = rep1
-    d.reps[2] = rep2
-    d.reps[3] = rep3
+    d.state = c.state
+    d.reps = [c.rep0, c.rep1, c.rep2, c.rep3]
     Ok(())
 }
 
-fn reset(mut d: Decoder, mut probs: List[u16], properties: u64) -> Result[(), limits.Error] {
+fn reset(
+    mut d: Decoder,
+    mut probs: Inline[u16, 16384],
+    properties: u64,
+) -> Result[(), limits.Error] {
     let lc = properties % 9
     let lp = properties / 9 % 5
     let pb = properties / 45
@@ -750,21 +777,10 @@ fn reset(mut d: Decoder, mut probs: List[u16], properties: u64) -> Result[(), li
     d.pos_mask = (1u64 << pb) - 1
     d.state = 0
     d.reps = [1; 4]
-    let needed = LITERAL + (768u64 << (lc + lp))
-    let cur = list.len(probs)
-    if d.clean && cur == needed {
-        return Ok(())
+    if !d.clean {
+        probs = [1024; 16384]
+        d.clean = true
     }
-    if cur == needed {
-        list.fill_slice(mut probs, 0, needed, 1024u16)
-    } else if cur > needed {
-        list.truncate(mut probs, needed)
-        list.fill_slice(mut probs, 0, needed, 1024u16)
-    } else {
-        list.clear(mut probs)
-        list.fill(mut probs, needed, 1024u16)
-    }
-    d.clean = true
     Ok(())
 }
 
@@ -785,8 +801,8 @@ fn chunks(
     reason: limits.Error,
     mut budget: limits.Budget,
 ) -> Result[u64, limits.Error] {
-    let mut probs: List[u16] = list.new()
-    let mut d = Decoder(state: 0, reps: [1; 4], lc: 0, literal_mask: 0, pos_mask: 0, clean: false)
+    let mut probs: Inline[u16, 16384] = [1024; 16384]
+    let mut d = Decoder(state: 0, reps: [1; 4], lc: 0, literal_mask: 0, pos_mask: 0, clean: true)
     let mut at = 0u64
     let before = list.len(out)
     let mut start = before

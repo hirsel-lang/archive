@@ -74,8 +74,10 @@ fn power(n: u64) -> u64 noalloc {
 // carry-less product of reflected words is one bit short, hence each odd power.
 const FOLD: Inline[u64, 4] = [power(575), power(511), power(191), power(127)]
 
-fn block_at(data: Bytes, at: u64) -> Simd[u64, 2] noalloc {
-    simd.cast((list.lanes(data, at) : Simd[u8, 16]))
+fn fold(lo: u64, hi: u64, by: Simd[u64, 2]) -> (u64, u64) noalloc {
+    let v: Simd[u64, 2] = simd.from([lo, hi])
+    let p = simd.clmul(v, by, Low64, Low64) ^ simd.clmul(v, by, High64, High64)
+    (simd.extract(p, 0), simd.extract(p, 1))
 }
 
 /// CRC-64/XZ, the reflected ECMA polynomial with all-ones initial and final XOR.
@@ -87,37 +89,42 @@ pub fn crc64(data: Bytes) -> u64 {
     if n >= 64 {
         let far: Simd[u64, 2] = simd.from([FOLD[0], FOLD[1]])
         let near: Simd[u64, 2] = simd.from([FOLD[2], FOLD[3]])
-        let mut a = block_at(data, 0) ^ simd.from([crc, 0u64])
-        let mut b = block_at(data, 16)
-        let mut c = block_at(data, 32)
-        let mut d = block_at(data, 48)
+        let mut a0 = list.word_le(data, 0) ^ crc
+        let mut a1: u64 = list.word_le(data, 8)
+        let mut b0: u64 = list.word_le(data, 16)
+        let mut b1: u64 = list.word_le(data, 24)
+        let mut c0: u64 = list.word_le(data, 32)
+        let mut c1: u64 = list.word_le(data, 40)
+        let mut d0: u64 = list.word_le(data, 48)
+        let mut d1: u64 = list.word_le(data, 56)
         at = 64
         while n - at >= 64 {
-            let next = list.slice(data, at, at + 64)
-            a = simd.clmul(a, far, Low64, Low64)
-                ^ simd.clmul(a, far, High64, High64)
-                ^ simd.cast((list.lanes(next, 0) : Simd[u8, 16]))
-            b = simd.clmul(b, far, Low64, Low64)
-                ^ simd.clmul(b, far, High64, High64)
-                ^ simd.cast((list.lanes(next, 16) : Simd[u8, 16]))
-            c = simd.clmul(c, far, Low64, Low64)
-                ^ simd.clmul(c, far, High64, High64)
-                ^ simd.cast((list.lanes(next, 32) : Simd[u8, 16]))
-            d = simd.clmul(d, far, Low64, Low64)
-                ^ simd.clmul(d, far, High64, High64)
-                ^ simd.cast((list.lanes(next, 48) : Simd[u8, 16]))
+            let (a2, a3) = fold(a0, a1, far)
+            a0 = a2 ^ list.word_le(data, at)
+            a1 = a3 ^ list.word_le(data, at + 8)
+            let (b2, b3) = fold(b0, b1, far)
+            b0 = b2 ^ list.word_le(data, at + 16)
+            b1 = b3 ^ list.word_le(data, at + 24)
+            let (c2, c3) = fold(c0, c1, far)
+            c0 = c2 ^ list.word_le(data, at + 32)
+            c1 = c3 ^ list.word_le(data, at + 40)
+            let (d2, d3) = fold(d0, d1, far)
+            d0 = d2 ^ list.word_le(data, at + 48)
+            d1 = d3 ^ list.word_le(data, at + 56)
             at += 64
         }
-        b = b ^ simd.clmul(a, near, Low64, Low64) ^ simd.clmul(a, near, High64, High64)
-        c = c ^ simd.clmul(b, near, Low64, Low64) ^ simd.clmul(b, near, High64, High64)
-        a = d ^ simd.clmul(c, near, Low64, Low64) ^ simd.clmul(c, near, High64, High64)
+        let (e0, e1) = fold(a0, a1, near)
+        let (f0, f1) = fold(b0 ^ e0, b1 ^ e1, near)
+        let (g0, g1) = fold(c0 ^ f0, c1 ^ f1, near)
+        a0 = d0 ^ g0
+        a1 = d1 ^ g1
         while n - at >= 16 {
-            a = simd.clmul(a, near, Low64, Low64)
-                ^ simd.clmul(a, near, High64, High64)
-                ^ block_at(data, at)
+            let (h0, h1) = fold(a0, a1, near)
+            a0 = h0 ^ list.word_le(data, at)
+            a1 = h1 ^ list.word_le(data, at + 8)
             at += 16
         }
-        crc = crc64_word(table, crc64_word(table, simd.extract(a, 0)) ^ simd.extract(a, 1))
+        crc = crc64_word(table, crc64_word(table, a0) ^ a1)
     }
     while n - at >= 8 {
         crc = crc64_word(table, crc ^ list.word_le(data, at))

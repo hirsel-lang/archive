@@ -1,0 +1,439 @@
+// An LZMA2 encoder written from the format's description, with a table layout of its own.
+type Coder {
+    low: u64,
+    width: u64,
+    cache: u64,
+    pending: u64,
+    packed: Bytes,
+    odds: List[u64],
+    plain: Bytes,
+    start: u64,
+    state: u64,
+    reps: Inline[u64, 4],
+    lc: u64,
+    lp: u64,
+    pb: u64,
+}
+
+fn carry(mut k: Coder) {
+    if k.low < 0xff000000 || k.low >= 0x100000000 {
+        while k.pending > 0 {
+            list.push(mut k.packed, int.truncate(k.cache + k.low / 0x100000000))
+            k.cache = 255
+            k.pending -= 1
+        }
+        k.cache = k.low / 0x1000000 % 256
+    }
+    k.pending += 1
+    k.low = k.low % 0x1000000 * 256
+}
+
+fn put(mut k: Coder, index: u64, one: bool) {
+    let p = k.odds[index]
+    let split = k.width / 2048 * p
+    if one {
+        k.low += split
+        k.width -= split
+        k.odds[index] = p - p / 32
+    } else {
+        k.width = split
+        k.odds[index] = p + (2048 - p) / 32
+    }
+    while k.width < 0x1000000 {
+        k.width *= 256
+        carry(mut k)
+    }
+}
+
+fn put_tree(mut k: Coder, base: u64, bits: u64, value: u64) {
+    let mut node = 1u64
+    for i in 0 .. bits {
+        let one = (value >> (bits - 1 - i)) & 1
+        put(mut k, base + node, one == 1)
+        node = node * 2 + one
+    }
+}
+
+fn put_low_first(mut k: Coder, base: u64, bits: u64, value: u64) {
+    let mut node = 1u64
+    for i in 0 .. bits {
+        let one = (value >> i) & 1
+        put(mut k, base + node, one == 1)
+        node = node * 2 + one
+    }
+}
+
+fn put_length(mut k: Coder, base: u64, context: u64, len: u64) {
+    put(mut k, base, len >= 10)
+    if len < 10 {
+        put_tree(mut k, base + 100 + context * 8, 3, len - 2)
+        return
+    }
+    put(mut k, base + 1, len >= 18)
+    if len < 18 {
+        put_tree(mut k, base + 300 + context * 8, 3, len - 10)
+    } else {
+        put_tree(mut k, base + 500, 8, len - 18)
+    }
+}
+
+fn copy_back(mut k: Coder, len: u64) {
+    for _ in 0 .. len {
+        let byte = k.plain[list.len(k.plain) - k.reps[0]]
+        list.push(mut k.plain, byte)
+    }
+}
+
+fn put_match(mut k: Coder, dist: u64, len: u64) {
+    let context = (list.len(k.plain) - k.start) % (1 << k.pb)
+    put(mut k, k.state * 16 + context, true)
+    put(mut k, 200 + k.state, false)
+    put_length(mut k, 1000, context, len)
+    let d = dist - 1
+    let mut slot = d
+    let mut bits = 0u64
+    if d >= 4 {
+        while (d >> bits) >= 4 {
+            bits += 1
+        }
+        slot = bits * 2 + (d >> bits)
+    }
+    put_tree(mut k, 600 + order.min(len - 2, 3) * 64, 6, slot)
+    let rest = d % (1 << bits)
+    if slot >= 14 {
+        for i in 0 .. bits - 4 {
+            k.width /= 2
+            if (rest >> (bits - 1 - i)) & 1 == 1 {
+                k.low += k.width
+            }
+            while k.width < 0x1000000 {
+                k.width *= 256
+                carry(mut k)
+            }
+        }
+        put_low_first(mut k, 900, 4, rest % 16)
+    } else if slot >= 4 {
+        put_low_first(mut k, 3000 + slot * 64, bits, rest)
+    }
+    k.reps = [dist, k.reps[0], k.reps[1], k.reps[2]]
+    k.state = if k.state < 7 {
+        7
+    } else {
+        10
+    }
+    copy_back(mut k, len)
+}
+
+// Repeats distance `which`. A length of 1 is the short form of distance 0.
+fn put_repeat(mut k: Coder, which: u64, len: u64) {
+    let context = (list.len(k.plain) - k.start) % (1 << k.pb)
+    put(mut k, k.state * 16 + context, true)
+    put(mut k, 200 + k.state, true)
+    put(mut k, 220 + k.state, which > 0)
+    if which == 0 {
+        put(mut k, 300 + k.state * 16 + context, len > 1)
+    } else {
+        put(mut k, 240 + k.state, which > 1)
+        if which > 1 {
+            put(mut k, 260 + k.state, which > 2)
+        }
+        let dist = k.reps[which]
+        for i in 0 .. which {
+            k.reps[which - i] = k.reps[which - i - 1]
+        }
+        k.reps[0] = dist
+    }
+    if len == 1 {
+        k.state = if k.state < 7 {
+            9
+        } else {
+            11
+        }
+    } else {
+        put_length(mut k, 2000, context, len)
+        k.state = if k.state < 7 {
+            8
+        } else {
+            11
+        }
+    }
+    copy_back(mut k, len)
+}
+
+fn put_literal(mut k: Coder, byte: u64) {
+    let at = list.len(k.plain)
+    put(mut k, k.state * 16 + (at - k.start) % (1 << k.pb), false)
+    let before: u64 = if at == k.start {
+        0
+    } else {
+        int.widen(k.plain[at - 1])
+    }
+    let base = 4000 + 768 * ((at - k.start) % (1 << k.lp) * (1 << k.lc) + (before >> (8 - k.lc)))
+    if k.state < 7 {
+        put_tree(mut k, base, 8, byte)
+    } else {
+        let guess: u64 = int.widen(k.plain[at - k.reps[0]])
+        let mut node = 1u64
+        let mut same = true
+        for i in 0u64 .. 8 {
+            let hint = (guess >> (7 - i)) & 1
+            let one = (byte >> (7 - i)) & 1
+            put(
+                mut k,
+                if same {
+                    base + 256 + hint * 256 + node
+                } else {
+                    base + node
+                },
+                one == 1,
+            )
+            node = node * 2 + one
+            same = same && hint == one
+        }
+    }
+    k.state = if k.state < 4 {
+        0
+    } else if k.state < 10 {
+        k.state - 3
+    } else {
+        k.state - 6
+    }
+    list.push(mut k.plain, int.narrow(byte))
+}
+
+fn roll(mut seed: u64, n: u64) -> u64 {
+    seed = int.wrapping_add(int.wrapping_mul(seed, 6364136223846793005), 1442695040888963407)
+    (seed >> 33) % n
+}
+
+// Runs of like symbols push probabilities to both ends of their range.
+fn put_symbols(mut k: Coder, mut seed: u64, runs: u64) {
+    for _ in 0 .. runs {
+        let kind = roll(mut seed, 6)
+        let fixed = roll(mut seed, 256)
+        let which = roll(mut seed, 4)
+        let long = roll(mut seed, 8) == 0
+        let times = if roll(mut seed, 6) == 0 {
+            150
+        } else {
+            roll(mut seed, 8) + 1
+        }
+        for _ in 0 .. times {
+            let have = list.len(k.plain) - k.start
+            let len = 2
+                + roll(
+                    mut seed,
+                    if long && times < 9 {
+                        272
+                    } else {
+                        20
+                    },
+                )
+            if kind == 0 || have == 0 {
+                put_literal(mut k, roll(mut seed, 256))
+            } else if kind == 1 {
+                put_literal(mut k, fixed)
+            } else if kind == 2 {
+                let guess: u64 = int.widen(k.plain[list.len(k.plain) - k.reps[0]])
+                put_literal(mut k, guess ^ (1 << roll(mut seed, 9)) % 256)
+            } else if kind == 3 {
+                put_repeat(mut k, 0, 1)
+            } else if kind == 4 && k.reps[which] <= have {
+                put_repeat(mut k, which, len)
+            } else {
+                let reach = order.min(have, 1 << (1 + roll(mut seed, 16)))
+                put_match(mut k, 1 + roll(mut seed, reach), len)
+            }
+        }
+    }
+}
+
+// Starts a compressed chunk, with the resets its control byte stands for.
+fn begin(mut k: Coder, control: u64) {
+    if control >= 224 {
+        k.start = list.len(k.plain)
+    }
+    if control >= 160 {
+        k.odds = list.new()
+        list.fill(mut k.odds, 16384, 1024)
+        k.state = 0
+        k.reps = [1; 4]
+    }
+    k.low = 0
+    k.width = 0xffffffff
+    k.cache = 0
+    k.pending = 1
+    k.packed = list.new()
+}
+
+// Ends the chunk that began at `before`: its header, then the range coder's bytes.
+fn finish(mut k: Coder, control: u64, before: u64) -> (Bytes, Bytes) {
+    for _ in 0u64 .. 5 {
+        carry(mut k)
+    }
+    let size = list.len(k.plain) - before - 1
+    let mut head: Bytes = list.new()
+    list.push(mut head, int.narrow(control + size / 65536))
+    list.push(mut head, int.narrow(size / 256 % 256))
+    list.push(mut head, int.narrow(size % 256))
+    let packed = list.len(k.packed) - 1
+    list.push(mut head, int.narrow(packed / 256))
+    list.push(mut head, int.narrow(packed % 256))
+    if control >= 192 {
+        list.push(mut head, int.narrow((k.pb * 5 + k.lp) * 9 + k.lc))
+    }
+    (head, clone(k.packed))
+}
+
+fn chunk(mut k: Coder, mut seed: u64, control: u64, runs: u64) -> (Bytes, Bytes) {
+    begin(mut k, control)
+    let before = list.len(k.plain)
+    put_symbols(mut k, mut seed, runs)
+    finish(mut k, control, before)
+}
+
+fn put_crc(mut out: Bytes, start: u64) {
+    let crc: u64 = int.widen(std.crc32.hash(list.slice(out, start, list.len(out))))
+    for i in 0u64 .. 4 {
+        list.push(mut out, int.truncate(crc >> (8 * i)))
+    }
+}
+
+// A stream of one block without a check. Naming the packed size ends the decoder's input
+// at the block's last byte.
+fn stream_of(body: Bytes, size: u64, named: bool) -> Bytes {
+    let mut out: Bytes = b"\xfd7zXZ\0\0\0\xff\x12\xd9\x41"
+    let mut head: Bytes = if named {
+        b"\0\x40"
+    } else {
+        b"\0\0"
+    }
+    if named {
+        list.append(mut head, result.unwrap(xz.encode_vli(list.len(body))))
+    }
+    list.append(mut head, b"\x21\x01\x0a")
+    while list.len(head) % 4 != 0 {
+        list.push(mut head, 0)
+    }
+    head[0] = int.narrow(list.len(head) / 4)
+    put_crc(mut head, 0)
+    let unpadded = list.len(head) + list.len(body)
+    list.append(mut out, head)
+    list.append(mut out, body)
+    while list.len(out) % 4 != 0 {
+        list.push(mut out, 0)
+    }
+    let index = list.len(out)
+    list.append(mut out, b"\0\x01")
+    list.append(mut out, result.unwrap(xz.encode_vli(unpadded)))
+    list.append(mut out, result.unwrap(xz.encode_vli(size)))
+    while list.len(out) % 4 != 0 {
+        list.push(mut out, 0)
+    }
+    put_crc(mut out, index)
+    let words = (list.len(out) - index) / 4 - 1
+    let mut foot: Bytes = b"\0\0\0\0\0\0"
+    foot[0] = int.narrow(words)
+    put_crc(mut foot, 0)
+    list.append(mut out, list.slice(foot, 6, 10))
+    list.append(mut out, list.slice(foot, 0, 6))
+    list.append(mut out, b"YZ")
+    out
+}
+
+fn coder(lc: u64, lp: u64, pb: u64) -> Coder {
+    Coder(
+        low: 0,
+        width: 0,
+        cache: 0,
+        pending: 0,
+        packed: list.new(),
+        odds: list.new(),
+        plain: list.new(),
+        start: 0,
+        state: 0,
+        reps: [1; 4],
+        lc: lc,
+        lp: lp,
+        pb: pb,
+    )
+}
+
+@test
+fn xz_lzma2_encoded_symbols() -> Result[(), ()] {
+    let mut caps = limits.defaults()
+    caps.ratio = 1000000
+    let mut seed = 1u64
+    for pb in 0u64 .. 5 {
+        for lp in 0u64 .. 5 {
+            for lc in 0 .. 5 - lp {
+                let mut k = coder(lc, lp, pb)
+                let mut body: Bytes = list.new()
+                // Reset everything; carry on; reset the state; reset it and the
+                // properties; reset everything again.
+                for control in [224u64, 128u64, 160u64, 192u64, 224u64] {
+                    let (head, packed) = chunk(mut k, mut seed, control, 24)
+                    list.append(mut body, head)
+                    list.append(mut body, packed)
+                }
+                list.push(mut body, 0)
+                let size = list.len(k.plain)
+                for named in [false, true] {
+                    check(
+                        xz.decode(stream_of(body, size, named), caps) == Ok(clone(k.plain)),
+                        "encoded symbols",
+                    )
+                }
+            }
+        }
+    }
+    // A chunk that claims fewer packed bytes than it needs, with other data or nothing after it.
+    let mut k = coder(3, 0, 2)
+    let (head, packed) = chunk(mut k, mut seed, 224, 30)
+    let size = list.len(k.plain)
+    for claim in 5 .. list.len(packed) + 2 {
+        let mut body = clone(head)
+        body[3] = int.narrow((claim - 1) / 256)
+        body[4] = int.narrow((claim - 1) % 256)
+        list.append(mut body, list.slice(packed, 0, order.min(claim, list.len(packed))))
+        if claim > list.len(packed) {
+            list.push(mut body, 0)
+        }
+        list.push(mut body, 0)
+        let want: Result[Bytes, limits.Error] = if claim < list.len(packed) {
+            Error(Truncated)
+        } else if claim == list.len(packed) {
+            Ok(clone(k.plain))
+        } else {
+            Error(Invalid)
+        }
+        for named in [false, true] {
+            check(xz.decode(stream_of(body, size, named), caps) == want, "claimed packed size")
+        }
+    }
+    // A match may reach the first byte after a dictionary reset, and none before it.
+    for reach in [3u64, 4u64] {
+        let mut k = coder(3, 0, 2)
+        let (first_head, first) = chunk(mut k, mut seed, 224, 2)
+        begin(mut k, 224)
+        let before = list.len(k.plain)
+        for byte in 1u64 .. 4 {
+            put_literal(mut k, byte)
+        }
+        put_match(mut k, reach, 2)
+        let (head, packed) = finish(mut k, 224, before)
+        let mut body = first_head
+        list.append(mut body, first)
+        list.append(mut body, head)
+        list.append(mut body, packed)
+        list.push(mut body, 0)
+        let want: Result[Bytes, limits.Error] = if reach == 3 {
+            Ok(clone(k.plain))
+        } else {
+            Error(Invalid)
+        }
+        let stream = stream_of(body, list.len(k.plain), false)
+        check(xz.decode(stream, caps) == want, "reach of a match")
+    }
+    Ok(())
+}
