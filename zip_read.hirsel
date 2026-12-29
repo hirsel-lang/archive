@@ -739,6 +739,9 @@ fn forward_read(
     }
     list.append(mut stream.data, more)
     stream.start = at
+    if buffered == 0 {
+        return Ok(take more)
+    }
     Ok(clone(list.slice(stream.data, 0, size)))
 }
 
