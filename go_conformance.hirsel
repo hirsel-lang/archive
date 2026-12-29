@@ -455,6 +455,28 @@ fn zip_directory_disagreement() -> Result[(), String] waits {
     Ok(())
 }
 
+/// APPNOTE 4.3.9.2: a local ZIP64 field gives the descriptor 8-byte sizes, even when the
+/// fixed fields hold zero. Python 3.12 zipfile reads this one, raw Deflate of "hello".
+@test
+fn zip64_descriptor_width() -> Result[(), ()] waits {
+    let mut data: Bytes =
+        b"PK\x03\x04\x2d\x00\x08\x08\x08\x00\x00\x00\x21\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x14\x00a\x01\x00\x10\x00"
+    list.fill(mut data, 16, 0)
+    list.append(mut data, b"\xcb\x48\xcd\xc9\xc9\x07\x00PK\x07\x08\x86\xa6\x10\x36")
+    list.append(mut data, b"\x07\x00\x00\x00\x00\x00\x00\x00\x05\x00\x00\x00\x00\x00\x00\x00")
+    check(local_result(data) == Ok(()), "local reader")
+    let start: u32 = int.narrow(list.len(data))
+    list.append(
+        mut data,
+        b"PK\x01\x02\x2d\x03\x2d\x00\x08\x08\x08\x00\x00\x00\x21\x00\x86\xa6\x10\x36\x07\x00\x00\x00\x05\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xa4\x81\x00\x00\x00\x00a",
+    )
+    list.append(mut data, b"PK\x05\x06\x00\x00\x00\x00\x01\x00\x01\x00\x2f\x00\x00\x00")
+    list.put_word_le(mut data, start)
+    list.append(mut data, b"\x00\x00")
+    check(zip_result(data, limits.defaults(), 0) == Ok(()), "directory reader")
+    Ok(())
+}
+
 /// Go archive/zip TestUnderSize: an entry that holds more bytes than its size states. Go's
 /// Deflate case, with Store and Zstd beside it.
 @test

@@ -169,7 +169,10 @@ fn central(
         disk: int.widen(list.word_le::[u16](fixed, 34)),
     )
     let mut paths: List[Bytes] = list.new()
-    let numbers = extra_fields(
+    let (
+        numbers,
+        _,
+    ) = extra_fields(
         name,
         mut paths,
         nums,
@@ -229,7 +232,10 @@ fn local(
         disk: 0,
     )
     let mut paths: List[Bytes] = list.new()
-    let numbers = extra_fields(
+    let (
+        numbers,
+        wide,
+    ) = extra_fields(
         name,
         mut paths,
         nums,
@@ -249,7 +255,8 @@ fn local(
         flags: flags,
         crc: list.word_le(fixed, 14),
         numbers: numbers,
-        wide: nums.size == MAX32 || nums.packed == MAX32,
+        // APPNOTE 4.3.9.2: descriptor sizes have 8 bytes when this field is present.
+        wide: wide,
     )
     Ok((take record, at + header_width))
 }

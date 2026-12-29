@@ -126,13 +126,14 @@ fn entry_kind(name: Bytes, system: u8, attributes: u64) -> Result[limits.Kind, l
 
 // APPNOTE 4.6.9. Only version 1 with a matching CRC describes this
 // header. Preserve every valid claim, including repeated extra fields.
+// The flag tells whether a ZIP64 field is present, even one with no value to replace.
 fn extra_fields(
     name: Bytes,
     mut paths: List[Bytes],
     fixed: Numbers,
     extra: Bytes,
     mut budget: limits.Budget,
-) -> Result[Numbers, limits.Error] {
+) -> Result[(Numbers, bool), limits.Error] {
     let mut checksum: Option[u32] = None()
     let mut values = fixed
     let mut seen = false
@@ -207,7 +208,7 @@ fn extra_fields(
     if values.disk != 0 {
         return Error(Unsupported)
     }
-    Ok(values)
+    Ok((values, seen))
 }
 
 fn verify_entry(

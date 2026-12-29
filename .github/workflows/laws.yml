@@ -23,7 +23,7 @@ jobs:
         bench
       # Tests run in fresh directories, so the suite reads its corpus through a bound fixture.
       tests: . --grant Fs --fixture suite=suite
-      floors: '{". --grant Fs --fixture suite=suite": 30}'
+      floors: '{". --grant Fs --fixture suite=suite": 40}'
       required: |-
         hirsel.ai/archive@1/conformance/ar_index_and_envelope_errors
         hirsel.ai/archive@1/conformance/ar_thin_and_metadata
@@ -61,5 +61,6 @@ jobs:
         hirsel.ai/archive@1/conformance/lzma2_match_overlap_class
         hirsel.ai/archive@1/conformance/zip_eocd_scan_edges
         hirsel.ai/archive@1/conformance/zip_writer_header_limits
+        hirsel.ai/archive@1/conformance/zip64_descriptor_width
         hirsel.ai/archive@1/tar/pax_digit_boundaries
         hirsel.ai/archive@1/tar/tar_hot_path_differential
