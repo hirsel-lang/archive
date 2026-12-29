@@ -281,12 +281,17 @@ pub fn find_member(records: List[Span], name: Bytes) -> Option[View[Span]] in re
     None()
 }
 
-/// Materialize ordinary members only. A thin archive has no inline file bodies.
-pub fn read(data: Bytes, caps: limits.Limits) -> Result[List[Member], limits.Error] {
+// A thin archive has no inline file bodies.
+pkg fn full_directory(data: Bytes, caps: limits.Limits) -> Result[List[Span], limits.Error] {
     if list.len(data) >= 8 && list.slice(data, 0, 8) == b"!<thin>\n" {
         return Error(Unsupported)
     }
-    let records = directory(data, caps, caps.input_bytes)?
+    directory(data, caps, caps.input_bytes)
+}
+
+/// Materialize ordinary members only. A thin archive has no inline file bodies.
+pub fn read(data: Bytes, caps: limits.Limits) -> Result[List[Member], limits.Error] {
+    let records = full_directory(data, caps)?
     let mut members: List[Member] = list.new()
     for record in records {
         if record.kind == File {

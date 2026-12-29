@@ -216,10 +216,11 @@ pub fn inspect_zip(data: Bytes, caps: limits.Limits) -> Result[(), limits.Error]
 
 pub fn inspect_ar(data: Bytes, caps: limits.Limits) -> Result[(), limits.Error] {
     let mut state = policy(caps)
-    let members = ar.read(data, caps)?
+    let members = ar.full_directory(data, caps)?
     for m in members {
-        let n = list.len(m.body)
-        let _ = entry(mut state, m.name, File, b"", n, n)?
+        if m.kind == File {
+            let _ = entry(mut state, m.name, File, b"", m.data_size, m.data_size)?
+        }
     }
     Ok(())
 }
