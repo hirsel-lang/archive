@@ -61,6 +61,8 @@ jobs:
         hirsel.ai/archive@1/conformance/lzma2_match_overlap_class
         hirsel.ai/archive@1/conformance/zip_eocd_scan_edges
         hirsel.ai/archive@1/conformance/zip_writer_header_limits
+        hirsel.ai/archive@1/conformance/xz_dictionary_limit_per_block
+        hirsel.ai/archive@1/conformance/xz_lzma2_probability_transitions
         hirsel.ai/archive@1/conformance/zip64_descriptor_width
         hirsel.ai/archive@1/tar/pax_digit_boundaries
         hirsel.ai/archive@1/tar/tar_hot_path_differential
