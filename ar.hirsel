@@ -110,7 +110,7 @@ fn member_name(
     if n == 0 {
         return Error(Invalid)
     }
-    if n >= 3 && list.slice(tag, 0, 3) == b"#1/" {
+    if n > 3 && list.slice(tag, 0, 3) == b"#1/" {
         let len = number(list.slice(tag, 3, n), 10, false)?
         if len == 0 || len > list.len(body) {
             return Error(Invalid)
@@ -220,7 +220,7 @@ pub fn directory(
         names_left -= list.len(name)
         let kind: Kind = if tag == b"//" {
             NameTable
-        } else if special || bsd_index(name) {
+        } else if special || (tag[0] != 47 && bsd_index(name)) {
             SymbolIndex
         } else {
             valid_name(name, caps.depth)?

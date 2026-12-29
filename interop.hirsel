@@ -182,6 +182,23 @@ fn ar_interop() -> Result[(), ()] {
         bsd[1].name == members[1].name && bsd[1].mode == 420 && bsd[1].body == b"hello",
         "BSD inline name padding",
     )
+    // GNU ar 2.42 `rcsD` writes the first archive for a file named #1. GNU ar and
+    // llvm-ar 18.1.3 list __.SYMDEF from the second: a table name is never an index.
+    let hash = result
+        .unwrap(ar.read(
+        b"!<arch>\n#1/             0           0     0     644     0         `\n",
+        caps,
+    ))
+    check(list.len(hash) == 1 && hash[0].name == b"#1", "GNU member named #1")
+    let symdef = result
+        .unwrap(ar.read(
+        b"!<arch>\n//                                              12        `\n__.SYMDEF/\n\n/0              0           0     0     644     4         `\nDATA",
+        caps,
+    ))
+    check(
+        list.len(symdef) == 1 && symdef[0].name == b"__.SYMDEF" && symdef[0].body == b"DATA",
+        "GNU table member named like a BSD index",
+    )
     let mut gnu = gnu_ar()
     gnu[94] = 255
     ar_error(gnu, Invalid)
