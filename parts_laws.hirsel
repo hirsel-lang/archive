@@ -1,7 +1,7 @@
 /// The independent fixture contains Store, Deflate and Zstd in that order.
 /// Read out of order and compare every byte with the fixture inputs.
 @test
-fn zip_selected_bodies() -> Result[(), ()] waits {
+fn zip_selected_bodies() -> Result[(), ()] {
     let mut dir = result.unwrap(zip.directory(python_zip(), limits.defaults(), 0))
     let entries = zip.members(dir)
     check(list.len(entries) == 3 && entries[1].name == b"compressed.bin", "physical order")
@@ -32,7 +32,7 @@ fn zip_selected_bodies() -> Result[(), ()] waits {
 /// Corrupt the expected CRC in both headers to preserve structural validity.
 /// A scan fails, but another entry must still be readable independently.
 @test
-fn zip_selective_integrity() -> Result[(), ()] waits {
+fn zip_selective_integrity() -> Result[(), ()] {
     let whole = written_zip(false)
     let (_, start) = zip32_end(whole)
     let names: List[Bytes] = [b"a.txt", b"d.txt", b"z.txt"]
@@ -58,7 +58,7 @@ fn zip_selective_integrity() -> Result[(), ()] waits {
     Ok(())
 }
 
-fn refuses_directory(input: Bytes, caps: limits.Limits, depth: u64, why: limits.Error) waits {
+fn refuses_directory(input: Bytes, caps: limits.Limits, depth: u64, why: limits.Error) {
     match zip.directory(clone(input), caps, depth) {
         Ok(_) => fail("accepted invalid directory"),
         Error(reason) => check(reason == why, "wrong directory refusal"),
@@ -66,7 +66,7 @@ fn refuses_directory(input: Bytes, caps: limits.Limits, depth: u64, why: limits.
 }
 
 @test
-fn zip_part_budget() -> Result[(), ()] waits {
+fn zip_part_budget() -> Result[(), ()] {
     let whole = written_zip(false)
     let mut caps = limits.defaults()
     refuses_directory(whole, caps, caps.depth, DepthLimit)
@@ -95,7 +95,7 @@ fn zip_part_budget() -> Result[(), ()] waits {
     Ok(())
 }
 
-fn pair_zip(first: Bytes, second: Bytes) -> Bytes waits {
+fn pair_zip(first: Bytes, second: Bytes) -> Bytes {
     let inputs: List[
         zip.Input,
     ] = [
@@ -117,7 +117,7 @@ fn pair_zip(first: Bytes, second: Bytes) -> Bytes waits {
 }
 
 @test
-fn zip_part_conflicts() -> Result[(), ()] waits {
+fn zip_part_conflicts() -> Result[(), ()] {
     let caps = limits.defaults()
     refuses_directory(pair_zip(b"a", b"a"), caps, 0, Overlap)
     refuses_directory(pair_zip(b"a/", b"a"), caps, 0, Overlap)
@@ -141,7 +141,7 @@ fn zip_part_conflicts() -> Result[(), ()] waits {
 /// Replay the Go rows in go_suite.hirsel against both public readers.
 /// A directory cannot give a file and a folder the same lookup key.
 @test
-fn zip_selected_go(suite: Dir) -> Result[(), String] waits {
+fn zip_selected_go(suite: Dir) -> Result[(), String] {
     for r in zip_rows() {
         if let Oracle = r.outcome {
             continue
@@ -193,7 +193,7 @@ fn zip_selected_go(suite: Dir) -> Result[(), String] waits {
 }
 
 @test
-fn zip_part_edges() -> Result[(), ()] waits {
+fn zip_part_edges() -> Result[(), ()] {
     let caps = limits.defaults()
     for wide in [false, true] {
         let data = written_zip(wide)
@@ -260,7 +260,7 @@ fn with_path(data: Bytes, field: Bytes) -> Bytes {
     take out
 }
 
-fn conflict(mut dir: zip.Directory, name: Bytes) waits {
+fn conflict(mut dir: zip.Directory, name: Bytes) {
     let outcome = zip.stream_part(
         mut dir,
         name,
@@ -273,7 +273,7 @@ fn conflict(mut dir: zip.Directory, name: Bytes) waits {
 }
 
 @test
-fn zip_part_names() -> Result[(), ()] waits {
+fn zip_part_names() -> Result[(), ()] {
     let caps = limits.defaults()
     let data = written_zip(false)
     let mut changed = clone(data)

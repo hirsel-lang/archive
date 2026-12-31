@@ -4,7 +4,7 @@ fn scan(
     caps: archive.limits.Limits,
     name: Bytes,
     mut inflated: u64,
-) -> Result[Bytes, archive.limits.Error] waits {
+) -> Result[Bytes, archive.limits.Error] {
     let mut found = false
     let mut keep = false
     let mut body: Bytes = list.new()
@@ -40,7 +40,7 @@ fn scan(
     Ok(take body)
 }
 
-pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
+pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr) -> Result[(), Exit] {
     let Some(mode) = args.get(argv, 0) else {
         return Error(Exit(status: 1))
     }

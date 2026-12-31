@@ -173,8 +173,8 @@ fn validate_member(m: Member, caps: limits.Limits) -> Result[(), limits.Error] {
 
 fn flush(
     mut f: Fill,
-    drain: scoped fn(mut Bytes) -> Result[(), limits.Error] waits,
-) -> Result[(), limits.Error] waits {
+    drain: scoped fn(mut Bytes) -> Result[(), limits.Error],
+) -> Result[(), limits.Error] {
     if list.len(f.buffer) != f.start {
         drain(mut f.buffer)?
         f.start = list.len(f.buffer)
@@ -185,8 +185,8 @@ fn flush(
 fn put(
     mut f: Fill,
     data: Bytes,
-    drain: scoped fn(mut Bytes) -> Result[(), limits.Error] waits,
-) -> Result[(), limits.Error] waits {
+    drain: scoped fn(mut Bytes) -> Result[(), limits.Error],
+) -> Result[(), limits.Error] {
     flush(mut f, drain)?
     list.append(mut f.buffer, data)
     drain(mut f.buffer)?
@@ -197,8 +197,8 @@ fn put(
 fn put_zeros(
     mut f: Fill,
     n: u64,
-    drain: scoped fn(mut Bytes) -> Result[(), limits.Error] waits,
-) -> Result[(), limits.Error] waits {
+    drain: scoped fn(mut Bytes) -> Result[(), limits.Error],
+) -> Result[(), limits.Error] {
     if n != 0 {
         if list.len(f.buffer) - f.start > FILL - n {
             flush(mut f, drain)?
@@ -222,8 +222,8 @@ fn put_header(
     mut f: Fill,
     m: Member,
     x: Fields,
-    drain: scoped fn(mut Bytes) -> Result[(), limits.Error] waits,
-) -> Result[(), limits.Error] waits {
+    drain: scoped fn(mut Bytes) -> Result[(), limits.Error],
+) -> Result[(), limits.Error] {
     admit(mut f, 512)?
     if list.len(f.buffer) - f.start > FILL - 512 {
         flush(mut f, drain)?
@@ -276,8 +276,8 @@ fn put_member(
     mut f: Fill,
     m: Member,
     caps: limits.Limits,
-    drain: scoped fn(mut Bytes) -> Result[(), limits.Error] waits,
-) -> Result[(), limits.Error] waits {
+    drain: scoped fn(mut Bytes) -> Result[(), limits.Error],
+) -> Result[(), limits.Error] {
     let marker: u8 = match m.kind {
         Regular => b'0',
         Folder => b'5',
@@ -316,8 +316,8 @@ fn put_extended(
     split: Option[u64],
     timed: bool,
     caps: limits.Limits,
-    drain: scoped fn(mut Bytes) -> Result[(), limits.Error] waits,
-) -> Result[(), limits.Error] waits {
+    drain: scoped fn(mut Bytes) -> Result[(), limits.Error],
+) -> Result[(), limits.Error] {
     let mut pax: Bytes = list.new()
     let (prefix, name): (Bytes, Bytes) = match split {
         Some(0) => (b"", clone(m.name)),
@@ -540,11 +540,11 @@ pub fn write(
         u64,
         u64,
         u64,
-        scoped fn(Bytes) -> Result[(), limits.Error] waits,
-    ) -> Result[(), limits.Error] waits,
+        scoped fn(Bytes) -> Result[(), limits.Error],
+    ) -> Result[(), limits.Error],
     mut output: Bytes,
-    drain: scoped fn(mut Bytes) -> Result[(), limits.Error] waits,
-) -> Result[u64, limits.Error] waits {
+    drain: scoped fn(mut Bytes) -> Result[(), limits.Error],
+) -> Result[u64, limits.Error] {
     let mut budget = limits.new_budget(caps, 0, 0)?
     if list.len(members) > caps.entries {
         return Error(CountLimit)
@@ -578,10 +578,10 @@ fn emit(
         u64,
         u64,
         u64,
-        scoped fn(Bytes) -> Result[(), limits.Error] waits,
-    ) -> Result[(), limits.Error] waits,
-    drain: scoped fn(mut Bytes) -> Result[(), limits.Error] waits,
-) -> Result[u64, limits.Error] waits {
+        scoped fn(Bytes) -> Result[(), limits.Error],
+    ) -> Result[(), limits.Error],
+    drain: scoped fn(mut Bytes) -> Result[(), limits.Error],
+) -> Result[u64, limits.Error] {
     let mask = (1u64 << names.bits) - 1
     for i in 0u64 .. list.len(members) {
         if i == names.duplicate {
@@ -617,7 +617,7 @@ fn emit(
                 id,
                 at,
                 n,
-                scoped fn(data: Bytes) -> Result[(), limits.Error] waits {
+                scoped fn(data: Bytes) -> Result[(), limits.Error] {
                     if let Some(e) = refused {
                         return Error(clone(e))
                     }

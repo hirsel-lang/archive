@@ -1,6 +1,6 @@
 // Adversarial TAR and ZIP inputs from go_vectors.hirsel. Path and link checks have no
 // opt-out, and the reader refuses a ZIP before it allocates for a forged count or offset.
-fn tar_result(data: Bytes, caps: limits.Limits) -> Result[(), limits.Error] waits {
+fn tar_result(data: Bytes, caps: limits.Limits) -> Result[(), limits.Error] {
     tar.stream(
         list.len(data),
         caps,
@@ -18,7 +18,7 @@ fn tar_result(data: Bytes, caps: limits.Limits) -> Result[(), limits.Error] wait
 }
 
 @test
-fn go_tar_adversarial() -> Result[(), ()] waits {
+fn go_tar_adversarial() -> Result[(), ()] {
     let caps = limits.defaults()
     check(
         tar_result(go_tar_traversal_dotdot(), caps) == Error(UnsafePath),
@@ -81,7 +81,7 @@ fn go_tar_adversarial() -> Result[(), ()] waits {
 }
 
 @test
-fn go_zip_adversarial() -> Result[(), ()] waits {
+fn go_zip_adversarial() -> Result[(), ()] {
     // Go TestCompressedDirectory: a JAR whose directory entry is deflated to zero bytes.
     let cdir = result.unwrap(gather_zip(go_zip_compressed_dir()))
     check(
@@ -216,7 +216,7 @@ fn pax_record(key: Bytes, value: Bytes) -> Bytes {
 /// has to leave the reader at the next record. Go's rows with trailing text test its residual
 /// string: here that text is itself a malformed record.
 @test
-fn go_pax_records() -> Result[(), String] waits {
+fn go_pax_records() -> Result[(), String] {
     let accepted: List[
         Bytes,
     ] = [
@@ -288,7 +288,7 @@ fn go_pax_records() -> Result[(), String] waits {
 /// Go archive/tar TestParsePAXTime. Expected times have floor seconds and nonnegative
 /// nanoseconds. Go drops digits past the ninth and accepts "1.": this reader refuses both.
 @test
-fn go_pax_times() -> Result[(), String] waits {
+fn go_pax_times() -> Result[(), String] {
     let times: List[
         (String, i64, u32),
     ] = [
@@ -369,7 +369,7 @@ fn go_pax_times() -> Result[(), String] waits {
 /// Every cut ZIP lacks its end record, including one cut between two entries.
 /// `zip.read_local` reads those: without a directory nothing shows that entries are missing.
 @test
-fn zip_prefixes_are_truncated() -> Result[(), String] waits {
+fn zip_prefixes_are_truncated() -> Result[(), String] {
     for wide in [false, true] {
         let whole = written_zip(wide)
         let mut boundaries = 0u64
@@ -444,7 +444,7 @@ fn gap(pad: u64, rest: Bytes) -> Bytes {
     take out
 }
 
-fn both_readers(data: Bytes) -> (Result[(), limits.Error], Result[(), limits.Error]) waits {
+fn both_readers(data: Bytes) -> (Result[(), limits.Error], Result[(), limits.Error]) {
     let read = zip_result(data, limits.defaults(), 0)
     let opened = match zip.directory(clone(data), limits.defaults(), 0) {
         Ok(_) => Ok(()),
@@ -455,7 +455,7 @@ fn both_readers(data: Bytes) -> (Result[(), limits.Error], Result[(), limits.Err
 
 /// The directory and the local records must list the same entries with the same fields.
 @test
-fn zip_directory_disagreement() -> Result[(), String] waits {
+fn zip_directory_disagreement() -> Result[(), String] {
     let whole = written_zip(false)
     for index in 0u64 .. 3 {
         if zip_result(unlisted(whole, index), limits.defaults(), 0) != Error(Invalid) {
@@ -500,7 +500,7 @@ fn zip_directory_disagreement() -> Result[(), String] waits {
 /// APPNOTE 4.3.9.2: a local ZIP64 field gives the descriptor 8-byte sizes, even when the
 /// fixed fields hold zero. Python 3.12 zipfile reads this one, raw Deflate of "hello".
 @test
-fn zip64_descriptor_width() -> Result[(), ()] waits {
+fn zip64_descriptor_width() -> Result[(), ()] {
     let mut data: Bytes =
         b"PK\x03\x04\x2d\x00\x08\x08\x08\x00\x00\x00\x21\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x14\x00a\x01\x00\x10\x00"
     list.fill(mut data, 16, 0)
@@ -522,7 +522,7 @@ fn zip64_descriptor_width() -> Result[(), ()] waits {
 /// Go archive/zip TestUnderSize: an entry that holds more bytes than its size states. Go's
 /// Deflate case, with Store and Zstd beside it.
 @test
-fn go_zip_under_size() -> Result[(), String] waits {
+fn go_zip_under_size() -> Result[(), String] {
     let whole = written_zip(false)
     let (_, start) = zip32_end(whole)
     let mut at = start
@@ -543,7 +543,7 @@ fn go_zip_under_size() -> Result[(), String] waits {
 /// Go also reads base-256 numbers (its first 21 nonempty rows) and text beside an inner NUL:
 /// this reader refuses both, since POSIX headers hold octal and readers disagree on the rest.
 @test
-fn go_tar_numbers() -> Result[(), String] waits {
+fn go_tar_numbers() -> Result[(), String] {
     let rows: List[
         (Bytes, Option[i64]),
     ] = [

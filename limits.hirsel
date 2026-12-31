@@ -255,8 +255,8 @@ pub fn fetch(
     end: u64,
     at: u64,
     n: u64,
-    source: scoped fn(u64, u64) -> Result[Bytes, Error] waits,
-) -> Result[Bytes, Error] waits {
+    source: scoped fn(u64, u64) -> Result[Bytes, Error],
+) -> Result[Bytes, Error] {
     if at > end || n > end - at {
         return Error(Truncated)
     }
@@ -298,8 +298,8 @@ pub fn emit(
     mut budget: Budget,
     cap: u64,
     data: Bytes,
-    sink: scoped fn(Bytes) -> Result[(), Error] waits,
-) -> Result[(), Error] waits {
+    sink: scoped fn(Bytes) -> Result[(), Error],
+) -> Result[(), Error] {
     let n = list.len(data)
     if n > cap - written {
         return Error(InputLimit)

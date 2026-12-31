@@ -714,8 +714,8 @@ fn feed_header(
     mut state: State,
     block: Bytes,
     rest: Bytes,
-    receive: scoped fn(Entry, View[Bytes]) -> Result[(), limits.Error] waits,
-) -> Result[bool, limits.Error] waits {
+    receive: scoped fn(Entry, View[Bytes]) -> Result[(), limits.Error],
+) -> Result[bool, limits.Error] {
     state.walk.at += 512
     if block[0] == 0 && zeros(block) {
         if state.walk.pending {
@@ -838,8 +838,8 @@ fn resolve_fields(
 /// Always finish the walk before committing effects. Padding is checked on advance.
 pub fn next(
     mut r: Reader,
-    receive: scoped fn(Entry, View[Bytes]) -> Result[(), limits.Error] waits,
-) -> Result[bool, limits.Error] waits {
+    receive: scoped fn(Entry, View[Bytes]) -> Result[(), limits.Error],
+) -> Result[bool, limits.Error] {
     // The full extent was checked before lending the body. Only its final
     // padding needs to be read, but each skipped range still costs a step.
     while r.state.walk.part == Body {
@@ -878,8 +878,8 @@ fn member(
     n: Numbers,
     scan: Scan,
     rest: Bytes,
-    receive: scoped fn(Entry, View[Bytes]) -> Result[(), limits.Error] waits,
-) -> Result[(), limits.Error] waits {
+    receive: scoped fn(Entry, View[Bytes]) -> Result[(), limits.Error],
+) -> Result[(), limits.Error] {
     let end = scan.name_end
     let plain = scan.plain
     let extended = state.walk.pending || state.walk.shared
@@ -981,10 +981,10 @@ pub fn stream(
     size: u64,
     caps: limits.Limits,
     depth: u64,
-    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
-    receive: scoped fn(Entry) -> Result[(), limits.Error] waits,
-    receive_data: scoped fn(View[Bytes]) -> Result[(), limits.Error] waits,
-) -> Result[(), limits.Error] waits {
+    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error],
+    receive: scoped fn(Entry) -> Result[(), limits.Error],
+    receive_data: scoped fn(View[Bytes]) -> Result[(), limits.Error],
+) -> Result[(), limits.Error] {
     let mut state = new_state(size, caps, depth)?
     while let Some(n) = want(mut state.walk)? {
         let mut data = source(state.walk.at, n)?
@@ -1002,7 +1002,7 @@ pub fn stream(
                 mut state,
                 data,
                 list.slice(data, 0, 0),
-                scoped fn(m: Entry, _body: View[Bytes]) -> Result[(), limits.Error] waits {
+                scoped fn(m: Entry, _body: View[Bytes]) -> Result[(), limits.Error] {
                     receive(m)
                 },
             )?

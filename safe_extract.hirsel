@@ -181,7 +181,7 @@ fn classify(kind: limits.Kind) -> EntryKind {
     }
 }
 
-pub fn inspect_tar(data: Bytes, caps: limits.Limits) -> Result[(), limits.Error] waits {
+pub fn inspect_tar(data: Bytes, caps: limits.Limits) -> Result[(), limits.Error] {
     let mut state = policy(caps)
     let mut r = tar.reader(data, caps, 0)?
     while tar.next(
@@ -194,7 +194,7 @@ pub fn inspect_tar(data: Bytes, caps: limits.Limits) -> Result[(), limits.Error]
     Ok(())
 }
 
-pub fn inspect_zip(data: Bytes, caps: limits.Limits) -> Result[(), limits.Error] waits {
+pub fn inspect_zip(data: Bytes, caps: limits.Limits) -> Result[(), limits.Error] {
     let mut state = policy(caps)
     zip.read(
         list.len(data),

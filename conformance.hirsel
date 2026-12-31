@@ -6,7 +6,7 @@ fn long_name() -> Bytes {
     b"pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp.txt"
 }
 
-fn written_tar(reverse: bool) -> Bytes waits {
+fn written_tar(reverse: bool) -> Bytes {
     let short = tar.file(b"a.txt", list.len(fixture_text()), tar.Time(seconds: 0, nanos: 0))
     let long = tar.file(long_name(), 10, tar.Time(seconds: -1, nanos: 750000000))
     let mut members: List[tar.Member] = list.new()
@@ -26,8 +26,8 @@ fn written_tar(reverse: bool) -> Bytes waits {
             index: u64,
             at: u64,
             n: u64,
-            put: scoped fn(Bytes) -> Result[(), limits.Error] waits,
-        ) -> Result[(), limits.Error] waits {
+            put: scoped fn(Bytes) -> Result[(), limits.Error],
+        ) -> Result[(), limits.Error] {
             let data: Bytes = if (index == 0) != reverse {
                 fixture_text()
             } else {
@@ -44,7 +44,7 @@ fn written_tar(reverse: bool) -> Bytes waits {
     take output
 }
 
-fn written_zip(wide: bool) -> Bytes waits {
+fn written_zip(wide: bool) -> Bytes {
     let mut files: List[zip.Input] = list.new()
     list.push(mut files, zip.Input(name: b"a.txt", method: Store, body: fixture_text()))
     list.push(mut files, zip.Input(name: b"d.txt", method: Deflate, body: fixture_text()))
@@ -69,7 +69,7 @@ fn range(data: Bytes, at: u64, n: u64) -> Result[Bytes, limits.Error] {
     Ok(clone(list.slice(data, at, at + n)))
 }
 
-fn read_tar(data: Bytes, name: Bytes, expected: Bytes, seconds: i64, nanos: u32) waits {
+fn read_tar(data: Bytes, name: Bytes, expected: Bytes, seconds: i64, nanos: u32) {
     let mut count = 0u64
     let mut cursor = 0u64
     let mut received: Bytes = list.new()
@@ -106,7 +106,7 @@ type Expected {
     body: Bytes,
 }
 
-fn read_zip(data: Bytes, expected: List[Expected], forward: bool, depth: u64) waits {
+fn read_zip(data: Bytes, expected: List[Expected], forward: bool, depth: u64) {
     let mut count = 0u64
     let mut received: Bytes = list.new()
     let mut cursor = 0u64
@@ -155,7 +155,7 @@ fn read_zip(data: Bytes, expected: List[Expected], forward: bool, depth: u64) wa
     )
 }
 
-fn zip_result(data: Bytes, caps: limits.Limits, depth: u64) -> Result[(), limits.Error] waits {
+fn zip_result(data: Bytes, caps: limits.Limits, depth: u64) -> Result[(), limits.Error] {
     zip.read(
         list.len(data),
         caps,
@@ -169,7 +169,7 @@ fn zip_result(data: Bytes, caps: limits.Limits, depth: u64) -> Result[(), limits
     )
 }
 
-fn local_result(data: Bytes) -> Result[(), limits.Error] waits {
+fn local_result(data: Bytes) -> Result[(), limits.Error] {
     zip.read_local(
         list.len(data),
         limits.defaults(),
@@ -183,7 +183,7 @@ fn local_result(data: Bytes) -> Result[(), limits.Error] waits {
     )
 }
 
-fn refusals(inflated: Bytes, nested: Bytes) waits {
+fn refusals(inflated: Bytes, nested: Bytes) {
     let names: Inline[
         Bytes,
         8,
@@ -266,7 +266,7 @@ fn refusals(inflated: Bytes, nested: Bytes) waits {
     check(local_result(short) == Error(Truncated), "ZIP short body")
 }
 
-fn tar_refusal() waits {
+fn tar_refusal() {
     let member = tar.file(b"a", 1, tar.Time(seconds: 0, nanos: 0))
     let mut output: Bytes = b"prefix"
     let mut calls = 0u64
@@ -277,8 +277,8 @@ fn tar_refusal() waits {
             _index: u64,
             _at: u64,
             _count: u64,
-            put: scoped fn(Bytes) -> Result[(), limits.Error] waits,
-        ) -> Result[(), limits.Error] waits {
+            put: scoped fn(Bytes) -> Result[(), limits.Error],
+        ) -> Result[(), limits.Error] {
             check(put(b"x") == Error(Missing), "first drain refusal")
             check(put(b"y") == Error(Missing), "refusal must stop output")
             Ok(())
@@ -294,7 +294,7 @@ fn tar_refusal() waits {
 }
 
 @test
-fn archive_conformance() -> Result[(), ()] waits {
+fn archive_conformance() -> Result[(), ()] {
     read_tar(gnu_ustar_tar(), b"a.txt", fixture_text(), 0, 0)
     read_tar(bsd_ustar_tar(), b"a.txt", fixture_text(), 1700000000, 0)
     read_tar(gnu_pax_tar(), long_name(), b"long name\n", -1, 750000000)
@@ -346,7 +346,7 @@ fn write_zip(
     caps: limits.Limits,
     wide: bool,
     mut output: Bytes,
-) -> Result[u64, limits.Error] waits {
+) -> Result[u64, limits.Error] {
     zip.write(
         files,
         caps,
@@ -359,7 +359,7 @@ fn write_zip(
 }
 
 @test
-fn zip_writer_header_limits() -> Result[(), ()] waits {
+fn zip_writer_header_limits() -> Result[(), ()] {
     let mut files: List[
         zip.Input,
     ] = [
@@ -406,7 +406,7 @@ fn zip_writer_header_limits() -> Result[(), ()] waits {
 }
 
 @test
-fn zip_zstd_writer_limits() -> Result[(), ()] waits {
+fn zip_zstd_writer_limits() -> Result[(), ()] {
     let mut files: List[zip.Input] = list.new()
     list.push(mut files, zip.Input(name: b"z", method: Zstd, body: fixture_text()))
     let mut caps = limits.defaults()
@@ -432,7 +432,7 @@ fn zip_zstd_writer_limits() -> Result[(), ()] waits {
 }
 
 @test
-fn zip_zstd_repeated_members() -> Result[(), ()] waits {
+fn zip_zstd_repeated_members() -> Result[(), ()] {
     // Two copies span a block boundary. Keep the ratio under the normal ZIP limit.
     let mut body: Bytes = list.with_capacity(131074)
     let mut rng = std.rand.new(1, 1)
@@ -538,7 +538,7 @@ fn repeated_bytes(n: u64, pat: Bytes) -> Bytes {
     take out
 }
 
-fn check_zip_eocd_ok(data: Bytes, expected_count: u64) waits {
+fn check_zip_eocd_ok(data: Bytes, expected_count: u64) {
     let caps = limits.defaults()
     let mut count = 0u64
     let res = zip.read(
@@ -560,7 +560,7 @@ fn check_zip_eocd_ok(data: Bytes, expected_count: u64) waits {
     check(list.len(zip.members(dir)) == expected_count, "ZIP EOCD directory")
 }
 
-fn check_zip_eocd_err(data: Bytes, want: limits.Error) waits {
+fn check_zip_eocd_err(data: Bytes, want: limits.Error) {
     let caps = limits.defaults()
     let res = zip.read(
         list.len(data),
@@ -582,7 +582,7 @@ fn check_zip_eocd_err(data: Bytes, want: limits.Error) waits {
 }
 
 @test
-fn zip_eocd_scan_edges() -> Result[(), ()] waits {
+fn zip_eocd_scan_edges() -> Result[(), ()] {
     let mut empty: Bytes = list.new()
     let _ = result.unwrap(write_zip(list.new(), limits.defaults(), false, mut empty))
     let small = written_zip(false)

@@ -7,8 +7,8 @@ type DirectoryInfo {
 fn directory_info(
     size: u64,
     mut budget: limits.Budget,
-    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
-) -> Result[DirectoryInfo, limits.Error] waits {
+    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error],
+) -> Result[DirectoryInfo, limits.Error] {
     if size < 22 {
         return Error(Truncated)
     }
@@ -92,8 +92,8 @@ fn zip64_directory(
     length: u64,
     offset: u64,
     mut budget: limits.Budget,
-    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
-) -> Result[DirectoryInfo, limits.Error] waits {
+    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error],
+) -> Result[DirectoryInfo, limits.Error] {
     if list.word_le::[u32](locator, 4) != 0 || list.word_le::[u32](locator, 16) != 1 {
         return Error(Unsupported)
     }
@@ -130,8 +130,8 @@ fn central(
     end: u64,
     caps: limits.Limits,
     mut budget: limits.Budget,
-    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
-) -> Result[(Record, u64), limits.Error] waits {
+    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error],
+) -> Result[(Record, u64), limits.Error] {
     if at > end || end - at < 46 {
         return Error(Truncated)
     }
@@ -198,8 +198,8 @@ fn local(
     end: u64,
     caps: limits.Limits,
     mut budget: limits.Budget,
-    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
-) -> Result[(Record, u64), limits.Error] waits {
+    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error],
+) -> Result[(Record, u64), limits.Error] {
     if at > end || end - at < 30 {
         return Error(Truncated)
     }
@@ -281,8 +281,8 @@ fn descriptor_end(
     at: u64,
     end: u64,
     mut budget: limits.Budget,
-    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
-) -> Result[u64, limits.Error] waits {
+    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error],
+) -> Result[u64, limits.Error] {
     let width: u64 = if wide {
         20
     } else {
@@ -367,8 +367,8 @@ fn location(
     end: u64,
     caps: limits.Limits,
     mut budget: limits.Budget,
-    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
-) -> Result[Location, limits.Error] waits {
+    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error],
+) -> Result[Location, limits.Error] {
     let (local_rec, body) = local(rec.numbers.offset, end, caps, mut budget, source)?
     if local_rec.method != rec.method || (local_rec.flags & 0xf7ff) != (rec.flags & 0xf7ff) {
         return Error(Invalid)
@@ -419,8 +419,8 @@ fn no_unlisted_record(
     at: u64,
     next: u64,
     mut budget: limits.Budget,
-    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
-) -> Result[(), limits.Error] waits {
+    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error],
+) -> Result[(), limits.Error] {
     let mut from = at
     while next - from >= 4 {
         let n = order.min(CHUNK, next - from)
@@ -469,8 +469,8 @@ fn validate_directory(
     dir: DirectoryInfo,
     caps: limits.Limits,
     mut budget: limits.Budget,
-    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
-) -> Result[(List[Record], List[Location]), limits.Error] waits {
+    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error],
+) -> Result[(List[Record], List[Location]), limits.Error] {
     if dir.count > caps.entries {
         return Error(CountLimit)
     }
@@ -540,10 +540,10 @@ fn copy_stored(
     start: u64,
     end: u64,
     mut budget: limits.Budget,
-    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
+    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error],
     mut out: Bytes,
-    drain: scoped fn(mut Bytes) -> Result[(), limits.Error] waits,
-) -> Result[Decoded, limits.Error] waits {
+    drain: scoped fn(mut Bytes) -> Result[(), limits.Error],
+) -> Result[Decoded, limits.Error] {
     let mut crc = 0u32
     let mut at = start
     while at < end {
@@ -569,10 +569,10 @@ fn decompress(
     max_output: u64,
     over_limit: limits.Error,
     mut budget: limits.Budget,
-    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
+    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error],
     mut out: Bytes,
-    drain: scoped fn(mut Bytes) -> Result[(), limits.Error] waits,
-) -> Result[Decoded, limits.Error] waits {
+    drain: scoped fn(mut Bytes) -> Result[(), limits.Error],
+) -> Result[Decoded, limits.Error] {
     let mut flate = if method == Deflate {
         Some(std.flate.decoder(Raw))
     } else {
@@ -660,10 +660,10 @@ fn transfer(
     start: u64,
     caps: limits.Limits,
     mut budget: limits.Budget,
-    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
+    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error],
     mut out: Bytes,
-    drain: scoped fn(mut Bytes) -> Result[(), limits.Error] waits,
-) -> Result[(), limits.Error] waits {
+    drain: scoped fn(mut Bytes) -> Result[(), limits.Error],
+) -> Result[(), limits.Error] {
     let end = start + rec.numbers.packed
     let decoded = if rec.method == Store {
         copy_stored(start, end, mut budget, source, mut out, drain)?
@@ -699,9 +699,9 @@ fn read_entry(
     at: u64,
     caps: limits.Limits,
     mut budget: limits.Budget,
-    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
-    receive: scoped fn(Event) -> Result[(), limits.Error] waits,
-) -> Result[(), limits.Error] waits {
+    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error],
+    receive: scoped fn(Event) -> Result[(), limits.Error],
+) -> Result[(), limits.Error] {
     let item = member(rec)
     if rec.kind == SymbolicLink {
         let mut target: Bytes = list.with_capacity(rec.numbers.size + 1)
@@ -735,7 +735,7 @@ fn read_entry(
         mut budget,
         source,
         mut out,
-        scoped fn(mut data: Bytes) -> Result[(), limits.Error] waits {
+        scoped fn(mut data: Bytes) -> Result[(), limits.Error] {
             receive(ZipData(replace(mut data, [])))
         },
     )
@@ -751,8 +751,8 @@ fn forward_read(
     mut stream: Forward,
     at: u64,
     size: u64,
-    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
-) -> Result[Bytes, limits.Error] waits {
+    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error],
+) -> Result[Bytes, limits.Error] {
     let next = stream.start + list.len(stream.data)
     if at < stream.start || at > next {
         return Error(Invalid)
@@ -803,9 +803,9 @@ fn read_local_descriptor(
     size: u64,
     caps: limits.Limits,
     mut budget: limits.Budget,
-    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
-    receive: scoped fn(Event) -> Result[(), limits.Error] waits,
-) -> Result[u64, limits.Error] waits {
+    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error],
+    receive: scoped fn(Event) -> Result[(), limits.Error],
+) -> Result[u64, limits.Error] {
     let mut rec = take input_record
     let (max_output, over_limit) = limits.output_bound(budget, size - payload)?
     let mut contents: List[Bytes] = list.new()
@@ -823,7 +823,7 @@ fn read_local_descriptor(
             mut budget,
             source,
             mut out,
-            scoped fn(mut data: Bytes) -> Result[(), limits.Error] waits {
+            scoped fn(mut data: Bytes) -> Result[(), limits.Error] {
                 receive(ZipData(replace(mut data, [])))
             },
         )?
@@ -870,9 +870,9 @@ fn read_local_records(
     size: u64,
     caps: limits.Limits,
     mut budget: limits.Budget,
-    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
-    receive: scoped fn(Event) -> Result[(), limits.Error] waits,
-) -> Result[(), limits.Error] waits {
+    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error],
+    receive: scoped fn(Event) -> Result[(), limits.Error],
+) -> Result[(), limits.Error] {
     let mut at = 0u64
     while at < size {
         let (take rec, payload) = local(at, size, caps, mut budget, source)?
@@ -897,15 +897,15 @@ fn read_local_members(
     size: u64,
     caps: limits.Limits,
     mut budget: limits.Budget,
-    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
-    receive: scoped fn(Event) -> Result[(), limits.Error] waits,
-) -> Result[(), limits.Error] waits {
+    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error],
+    receive: scoped fn(Event) -> Result[(), limits.Error],
+) -> Result[(), limits.Error] {
     let mut stream = Forward(start: 0, data: list.new())
     read_local_records(
         size,
         caps,
         mut budget,
-        scoped fn(at: u64, n: u64) -> Result[Bytes, limits.Error] waits {
+        scoped fn(at: u64, n: u64) -> Result[Bytes, limits.Error] {
             forward_read(mut stream, at, n, source)
         },
         receive,
@@ -920,9 +920,9 @@ pub fn read(
     size: u64,
     caps: limits.Limits,
     depth: u64,
-    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
-    receive: scoped fn(Event) -> Result[(), limits.Error] waits,
-) -> Result[(), limits.Error] waits {
+    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error],
+    receive: scoped fn(Event) -> Result[(), limits.Error],
+) -> Result[(), limits.Error] {
     let mut budget = limits.new_budget(caps, size, depth)?
     if size < 22 {
         return Error(Truncated)
@@ -945,9 +945,9 @@ pub fn read_local(
     size: u64,
     caps: limits.Limits,
     depth: u64,
-    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error] waits,
-    receive: scoped fn(Event) -> Result[(), limits.Error] waits,
-) -> Result[(), limits.Error] waits {
+    source: scoped fn(u64, u64) -> Result[Bytes, limits.Error],
+    receive: scoped fn(Event) -> Result[(), limits.Error],
+) -> Result[(), limits.Error] {
     let mut budget = limits.new_budget(caps, size, depth)?
     read_local_members(size, caps, mut budget, source, receive)
 }

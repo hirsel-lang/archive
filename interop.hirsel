@@ -230,7 +230,7 @@ fn ar_interop() -> Result[(), ()] {
 }
 
 @test
-fn extraction_policy() -> Result[(), ()] waits {
+fn extraction_policy() -> Result[(), ()] {
     let caps = limits.defaults()
     check(safe_extract.inspect_tar(gnu_ustar_tar(), caps) == Ok(()), "tar preflight")
     check(
@@ -430,7 +430,7 @@ fn ar_index_and_envelope_errors() -> Result[(), ()] {
 }
 
 @test
-fn repeated_paths() -> Result[(), ()] waits {
+fn repeated_paths() -> Result[(), ()] {
     let mut tar_bytes = gnu_ustar_tar()
     list.truncate(mut tar_bytes, 1024)
     list.append(mut tar_bytes, gnu_ustar_tar())

@@ -84,7 +84,7 @@ pub fn directory(
     take input: Bytes,
     caps: limits.Limits,
     depth: u64,
-) -> Result[Directory, limits.Error] waits {
+) -> Result[Directory, limits.Error] {
     let size = list.len(input)
     let mut budget = limits.new_budget(caps, size, depth)?
     let source = scoped fn(at: u64, n: u64) -> Result[Bytes, limits.Error] {
@@ -148,8 +148,8 @@ fn copy_part(
     input: Bytes,
     mut budget: limits.Budget,
     mut out: Bytes,
-    drain: scoped fn(mut Bytes) -> Result[(), limits.Error] waits,
-) -> Result[(), limits.Error] waits {
+    drain: scoped fn(mut Bytes) -> Result[(), limits.Error],
+) -> Result[(), limits.Error] {
     transfer(
         rec,
         body,
@@ -171,8 +171,8 @@ fn copy_part(
 pub fn stream_part(
     mut dir: Directory,
     name: Bytes,
-    sink: scoped fn(Bytes) -> Result[(), limits.Error] waits,
-) -> Result[(), limits.Error] waits {
+    sink: scoped fn(Bytes) -> Result[(), limits.Error],
+) -> Result[(), limits.Error] {
     let i = reserve_part(mut dir, name)?
     let mut chunk: Bytes = list.new()
     copy_part(
@@ -182,7 +182,7 @@ pub fn stream_part(
         dir.input,
         mut dir.budget,
         mut chunk,
-        scoped fn(mut data: Bytes) -> Result[(), limits.Error] waits {
+        scoped fn(mut data: Bytes) -> Result[(), limits.Error] {
             sink(data)?
             list.clear(mut data)
             Ok(())
@@ -191,7 +191,7 @@ pub fn stream_part(
 }
 
 /// Return a complete member only after its size and checksum agree.
-pub fn part(mut dir: Directory, name: Bytes) -> Result[Bytes, limits.Error] waits {
+pub fn part(mut dir: Directory, name: Bytes) -> Result[Bytes, limits.Error] {
     let i = reserve_part(mut dir, name)?
     // The spare byte lets a decoder reach the end of its stream without more room.
     let mut body: Bytes = list.with_capacity(dir.records[i].numbers.size + 1)

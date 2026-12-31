@@ -191,8 +191,8 @@ fn write_files(
     caps: limits.Limits,
     force_zip64: bool,
     mut budget: limits.Budget,
-    sink: scoped fn(Bytes) -> Result[(), limits.Error] waits,
-) -> Result[u64, limits.Error] waits {
+    sink: scoped fn(Bytes) -> Result[(), limits.Error],
+) -> Result[u64, limits.Error] {
     let count = list.len(inputs)
     if count > caps.entries {
         return Error(CountLimit)
@@ -283,8 +283,8 @@ pub fn write(
     inputs: List[Input],
     caps: limits.Limits,
     force_zip64: bool,
-    sink: scoped fn(Bytes) -> Result[(), limits.Error] waits,
-) -> Result[u64, limits.Error] waits {
+    sink: scoped fn(Bytes) -> Result[(), limits.Error],
+) -> Result[u64, limits.Error] {
     let mut budget = limits.new_budget(caps, 0, 0)?
     write_files(inputs, caps, force_zip64, mut budget, sink)
 }

@@ -357,7 +357,7 @@ fn sparse_range(image: Bytes, at: u64, n: u64) -> Bytes {
 /// libarchive. The default caps (README.md) refuse every one: an image past the 64 MiB input
 /// cap as InputLimit before the reader asks for a byte, and a smaller one, whose member is
 /// 5 GiB of deflated zeros, as an entry, total or ratio limit.
-fn zip64_golden(d: Dir, path: String) -> Result[(), String] waits {
+fn zip64_golden(d: Dir, path: String) -> Result[(), String] {
     let raw = file(d, path)?
     let mut image: Bytes = list.new()
     if let Error(_) = std.flate.decode(mut image, Gzip, raw, 67108864) {
@@ -415,7 +415,7 @@ fn zip64_golden(d: Dir, path: String) -> Result[(), String] waits {
     Ok(())
 }
 
-fn file(d: Dir, path: String) -> Result[Bytes, String] waits {
+fn file(d: Dir, path: String) -> Result[Bytes, String] {
     let mut data: Bytes = list.new()
     if let Error(_) = std.file.read(d, mut data, "\(GO_SUITE)\(path)") {
         return Error("\(path): unreadable")
@@ -424,7 +424,7 @@ fn file(d: Dir, path: String) -> Result[Bytes, String] waits {
 }
 
 /// The file's bytes; Go's `.base64` files are wrapped RFC 4648 text of the archive.
-fn input(d: Dir, path: String) -> Result[Bytes, String] waits {
+fn input(d: Dir, path: String) -> Result[Bytes, String] {
     let data = file(d, path)?
     if !std.string.ends_with(path, ".base64") {
         return Ok(data)
@@ -472,7 +472,7 @@ fn tar_bodies(heads: List[Got], all: Bytes) -> List[Got] {
     rows
 }
 
-fn gather_tar(data: Bytes) -> Result[List[Got], limits.Error] waits {
+fn gather_tar(data: Bytes) -> Result[List[Got], limits.Error] {
     let mut heads: List[Got] = list.new()
     let mut chunks: List[Bytes] = list.new()
     tar.stream(
@@ -509,7 +509,7 @@ fn gather_tar(data: Bytes) -> Result[List[Got], limits.Error] waits {
     Ok(tar_bodies(heads, all))
 }
 
-fn gather_zip(data: Bytes) -> Result[List[Got], limits.Error] waits {
+fn gather_zip(data: Bytes) -> Result[List[Got], limits.Error] {
     let mut heads: List[Got] = list.new()
     let mut starts: List[u64] = list.new()
     let mut all: Bytes = list.new()
@@ -545,7 +545,7 @@ fn gather_zip(data: Bytes) -> Result[List[Got], limits.Error] waits {
     Ok(bodies(heads, starts, all))
 }
 
-fn gather(path: String, data: Bytes) -> Result[List[Got], limits.Error] waits {
+fn gather(path: String, data: Bytes) -> Result[List[Got], limits.Error] {
     if std.string.starts_with(path, "tar/") {
         gather_tar(data)
     } else {
@@ -561,7 +561,7 @@ fn ended(r: Result[List[Got], limits.Error]) -> Result[u64, limits.Error] {
     }
 }
 
-fn body_ok(d: Dir, want: Body, got: Bytes) -> Result[bool, String] waits {
+fn body_ok(d: Dir, want: Body, got: Bytes) -> Result[bool, String] {
     match want {
         AnyBody => Ok(true),
         Crc(v) => Ok(std.crc32.hash(got) == v),
@@ -570,7 +570,7 @@ fn body_ok(d: Dir, want: Body, got: Bytes) -> Result[bool, String] waits {
     }
 }
 
-fn same(d: Dir, path: String, wants: List[Want], gots: List[Got]) -> Result[(), String] waits {
+fn same(d: Dir, path: String, wants: List[Want], gots: List[Got]) -> Result[(), String] {
     if list.len(wants) != list.len(gots) {
         return Error("\(path): \(list.len(gots)) members, want \(list.len(wants))")
     }
@@ -606,7 +606,7 @@ fn terminated(data: Bytes) -> Bytes {
     out
 }
 
-fn check_row(d: Dir, r: Row) -> Result[(), String] waits {
+fn check_row(d: Dir, r: Row) -> Result[(), String] {
     let path = clone(r.path)
     match r.outcome {
         Reads(wants) => match gather(path, input(d, path)?) {
@@ -650,7 +650,7 @@ fn check_row(d: Dir, r: Row) -> Result[(), String] waits {
 
 /// Go archive/tar and archive/zip testdata: every vendored file, by its row.
 @test
-fn go_archive_testdata(suite: Dir) -> Result[(), String] waits {
+fn go_archive_testdata(suite: Dir) -> Result[(), String] {
     covered(suite)?
     for r in go_rows() {
         check_row(suite, r)?
@@ -659,7 +659,7 @@ fn go_archive_testdata(suite: Dir) -> Result[(), String] waits {
 }
 
 /// Every vendored file has its row, and every Zip64 golden is refused.
-fn covered(d: Dir) -> Result[(), String] waits {
+fn covered(d: Dir) -> Result[(), String] {
     let rows = go_rows()
     let mut paths: List[String] = list.new()
     for r in rows {
@@ -775,7 +775,7 @@ fn cuts() -> List[Cut] {
     ]
 }
 
-fn src_bytes(d: Dir, src: Src) -> Result[Bytes, String] waits {
+fn src_bytes(d: Dir, src: Src) -> Result[Bytes, String] {
     match src {
         Gnu => file(d, "tar/gnu.tar"),
         Reg => {
@@ -793,7 +793,7 @@ fn src_bytes(d: Dir, src: Src) -> Result[Bytes, String] waits {
 
 /// Go archive/tar TestReadTruncation: each truncated stream ends as README.md says.
 @test
-fn go_tar_truncation(suite: Dir) -> Result[(), String] waits {
+fn go_tar_truncation(suite: Dir) -> Result[(), String] {
     let mut i = 0u64
     for c in cuts() {
         let mut data: Bytes = list.new()
