@@ -177,7 +177,10 @@ fn literals(
             let back = int.wrapping_sub(0, base)
             let mut spot = int.wrapping_add(base, 1) & 16383
             let mut p: u64 = int.widen(probs[spot])
-            for _ in 0u64 .. 8 {
+            // The first leaf is node 256, after exactly eight bits. With lc + lp <= 4,
+            // even group 15 keeps base + 511 within the probability table.
+            let limit = int.wrapping_add(base, 256)
+            while spot < limit {
                 let home = spot
                 let kid0 = int.wrapping_add(back, home << 1) & 16382
                 let kid1 = kid0 | 1
@@ -189,7 +192,6 @@ fn literals(
                     q.at = int.wrapping_add(q.at, 1)
                 }
                 let split = int.wrapping_mul(q.width >> 11, p)
-                let rise = int.wrapping_sub(p, 2017)
                 let code = q.code
                 let width1 = int.wrapping_sub(q.width, split)
                 let code1 = int.wrapping_sub(code, split)
@@ -203,11 +205,6 @@ fn literals(
                 } else {
                     code
                 }
-                let pull = if code >= split {
-                    p
-                } else {
-                    rise
-                }
                 spot = if code >= split {
                     kid1
                 } else {
@@ -217,6 +214,12 @@ fn literals(
                     p1
                 } else {
                     p0
+                }
+                let rise = int.wrapping_sub(p, 2017)
+                let pull = if code >= split {
+                    p
+                } else {
+                    rise
                 }
                 probs[home] = int.truncate(int.wrapping_sub(p, pull >> 5))
                 p = next
